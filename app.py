@@ -445,9 +445,35 @@ def estimates_table(res):
 
 
 def render_monolix_pop_table(res):
-    """Render bảng Population Parameter Estimates theo đúng bố cục và màu sắc của Monolix."""
+    """Render bảng Population Parameter Estimates theo đúng bố cục Monolix và tự động quy đổi Ref về Weighted Geometric Mean (logt)."""
     names = res["names"]
     fixed_rows, omega_rows, err_rows = [], [], []
+
+    # Tự động tính Weighted Geometric Mean (chuẩn nút logt của Monolix) để quy đổi P_pop tức thì
+    d_res = res.get("data", {})
+    ref_used_map = d_res.get("ref_medians", {}) or {}
+    cov_model = res.get("cov_model", {}) or {}
+    cov_types = d_res.get("cov_types", {}) or {}
+    bdf = d_res.get("baseline_cov")
+    w_sub = np.sum(d_res["mask"], axis=1).astype(float) if "mask" in d_res else None
+    ref_wmean_map = {}
+    ref_notes = []
+
+    if bdf is not None and w_sub is not None:
+        all_used_covs = {c for cs in cov_model.values() for c in cs}
+        for c in all_used_covs:
+            if cov_types.get(c, "continuous") == "continuous":
+                col_key = c if c in bdf.columns else f"{c}_base"
+                if col_key in bdf.columns:
+                    vals_c = pd.to_numeric(bdf[col_key], errors="coerce").values
+                    valid_m = np.isfinite(vals_c) & (vals_c > 0)
+                    if np.any(valid_m) and len(w_sub) == len(vals_c):
+                        w_v = w_sub[valid_m]
+                        rw = float(np.exp(np.sum(w_v * np.log(vals_c[valid_m])) / max(np.sum(w_v), 1e-9)))
+                        ref_wmean_map[c] = rw
+                        ru = float(ref_used_map.get(c, rw))
+                        if abs(rw - ru) / max(ru, 1e-9) > 1e-4:
+                            ref_notes.append(f"`{c}`: Ref = **{rw:.2f}** (Weighted Mean thay cho {ru:.2f})")
 
     def _fmt_num(x, digits=2):
         if x is None or not np.isfinite(x):
@@ -463,11 +489,19 @@ def render_monolix_pop_table(res):
 
     for lab, (est, se) in res["fim"].items():
         if lab in names:
-            val = float(np.exp(est))
-            s = float(np.exp(est) * se) if np.isfinite(se) else np.nan
+            shift_mu = 0.0
+            for c in cov_model.get(lab, []):
+                if c in ref_wmean_map and c in ref_used_map and float(ref_used_map[c]) > 0:
+                    b_key = f"beta_{lab}_{c}"
+                    if b_key in res["fim"]:
+                        beta_val = float(res["fim"][b_key][0])
+                        shift_mu += beta_val * float(np.log(ref_wmean_map[c] / float(ref_used_map[c])))
+            est_adj = float(est) + shift_mu
+            val = float(np.exp(est_adj))
+            s = float(np.exp(est_adj) * se) if np.isfinite(se) else np.nan
             rse = float(100 * se) if np.isfinite(se) else np.nan
-            p25 = float(np.exp(est - 1.96 * se)) if np.isfinite(se) else np.nan
-            p975 = float(np.exp(est + 1.96 * se)) if np.isfinite(se) else np.nan
+            p25 = float(np.exp(est_adj - 1.96 * se)) if np.isfinite(se) else np.nan
+            p975 = float(np.exp(est_adj + 1.96 * se)) if np.isfinite(se) else np.nan
             mlx_name = f"{'Cl' if lab == 'CL' else lab}_pop"
             fixed_rows.append((mlx_name, _fmt_num(val), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
         elif lab.startswith("beta_"):
@@ -553,7 +587,8 @@ def render_monolix_pop_table(res):
             html.append(f'<tr class="{cls}"><td class="mlx-param-col">{nm}</td><td class="mlx-num">{v}</td><td class="mlx-num">{s}</td><td class="mlx-num">{rse}</td><td class="mlx-num">{p25}</td><td class="mlx-num">{p975}</td></tr>')
 
     html.append("</tbody></table>")
-    return "\n".join(line.lstrip() for block in html for line in block.splitlines() if line.strip())
+    html_str = "\n".join(line.lstrip() for block in html for line in block.splitlines() if line.strip())
+    return html_str, ref_notes
 
 
 def convergence_figure(res):
@@ -1294,7 +1329,10 @@ def show_fit(res, clinical_data=None):
         if any(np.isnan(v[1]) for v in res["fim"].values()):
             st.warning("Hessian không xác định dương → không tính được SE.")
         if monolix_view:
-            st.markdown(render_monolix_pop_table(res), unsafe_allow_html=True)
+            mlx_html, mlx_ref_notes = render_monolix_pop_table(res)
+            st.markdown(mlx_html, unsafe_allow_html=True)
+            if mlx_ref_notes:
+                st.caption("Quy đổi tự động theo chuẩn Monolix `logt`: " + " | ".join(mlx_ref_notes))
         else:
             st.dataframe(estimates_table(res), width="stretch")
         c = st.columns(4)
