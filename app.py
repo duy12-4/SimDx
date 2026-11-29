@@ -471,8 +471,12 @@ def render_monolix_pop_table(res):
             mlx_name = f"{'Cl' if lab == 'CL' else lab}_pop"
             fixed_rows.append((mlx_name, _fmt_num(val), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
         elif lab.startswith("beta_"):
-            cov = lab.rsplit("_", 1)[-1]
-            p_base = lab[5:-len(cov) - 1]
+            p_base = next((p_n for p_n in names if lab.startswith(f"beta_{p_n}_")), "")
+            if p_base:
+                cov = lab[len(f"beta_{p_base}_"):]
+            else:
+                cov = lab.rsplit("_", 1)[-1]
+                p_base = lab[5:-len(cov) - 1]
             p_disp = "Cl" if p_base == "CL" else p_base
             val = float(est)
             s = float(se) if np.isfinite(se) else np.nan
@@ -549,7 +553,7 @@ def render_monolix_pop_table(res):
             html.append(f'<tr class="{cls}"><td class="mlx-param-col">{nm}</td><td class="mlx-num">{v}</td><td class="mlx-num">{s}</td><td class="mlx-num">{rse}</td><td class="mlx-num">{p25}</td><td class="mlx-num">{p975}</td></tr>')
 
     html.append("</tbody></table>")
-    return "\n".join(html)
+    return "\n".join(line.lstrip() for block in html for line in block.splitlines() if line.strip())
 
 
 def convergence_figure(res):
