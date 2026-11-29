@@ -8,12 +8,13 @@ import os
 import json
 import base64
 import pickle
+from datetime import datetime
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
-from scipy.stats import linregress, norm
+from scipy.stats import chi2, linregress, norm
 
 import pk_core as pk
 import data_io
@@ -1318,6 +1319,134 @@ def show_fit(res, clinical_data=None):
                 res["n_is_used"] = int(new_nis)
                 res["ic"] = pk.information_criteria(res, ll_new, se_new)
                 st.session_state["res"] = res
+                record_saem_run(res, source="SAEM", update_last_if_same=True)
+                save_current_session()
+                st.rerun()
+
+        st.markdown("---")
+        header("So sánh ΔOFV & Trực quan hóa Ảnh hưởng Covariates")
+        if not st.session_state.get("saem_history"):
+            record_saem_run(res, source="SAEM")
+        saem_hist = st.session_state.get("saem_history", [])
+        if len(saem_hist) < 2:
+            hist_df_1 = pd.DataFrame([{
+                "Run": f"#{h['run_num']}",
+                "Thời gian": h["timestamp"],
+                "Mô hình": h["model_name"],
+                "Covariates": h["covariates_str"],
+                "Error Model": h["error_model"],
+                "OFV (-2LL)": round(h["ofv"], 2),
+                "AIC": round(h["aic"], 2),
+                "BIC": round(h["bic"], 2),
+                "BICc": round(h["bicc"], 2),
+            } for h in saem_hist])
+            st.dataframe(hist_df_1, hide_index=True, width="stretch")
+            st.info("Hiện mới có 1 lần chạy SAEM. Hãy chọn/bỏ chọn covariate ở **Tab 2** (hoặc **PROPOSAL**) và chạy lại SAEM để so sánh ΔOFV.")
+        else:
+            run_labels = [h["label"] for h in saem_hist]
+            default_ref_idx = next((i for i, h in enumerate(saem_hist) if h["n_cov_params"] == 0), 0)
+            default_test_idx = len(saem_hist) - 1 if len(saem_hist) - 1 != default_ref_idx else (0 if default_ref_idx != 0 else 1)
+
+            c_cmp1, c_cmp2 = st.columns(2)
+            ref_idx = c_cmp1.selectbox(
+                "Mô hình Tham chiếu (Reference / Base)",
+                range(len(saem_hist)),
+                index=default_ref_idx,
+                format_func=lambda i: run_labels[i],
+                key="ofv_cmp_ref_idx"
+            )
+            test_idx = c_cmp2.selectbox(
+                "Mô hình So sánh (Test)",
+                range(len(saem_hist)),
+                index=default_test_idx,
+                format_func=lambda i: run_labels[i],
+                key="ofv_cmp_test_idx"
+            )
+
+            h_ref = saem_hist[ref_idx]
+            h_test = saem_hist[test_idx]
+            d_ofv = h_ref["ofv"] - h_test["ofv"]
+            d_aic = h_ref["aic"] - h_test["aic"]
+            d_bic = h_ref["bic"] - h_test["bic"]
+            d_bicc = h_ref["bicc"] - h_test["bicc"]
+            df_diff = abs(int(h_test["n_cov_params"]) - int(h_ref["n_cov_params"]))
+
+            m_d1, m_d2, m_d3, m_d4 = st.columns(4)
+            m_d1.metric("ΔOFV (Ref − Test)", f"{d_ofv:+.2f}", delta=f"OFV Test: {h_test['ofv']:.2f}")
+            m_d2.metric("ΔAIC (Ref − Test)", f"{d_aic:+.2f}", delta=f"AIC Test: {h_test['aic']:.2f}")
+            m_d3.metric("ΔBIC (Ref − Test)", f"{d_bic:+.2f}", delta=f"BIC Test: {h_test['bic']:.2f}")
+            m_d4.metric("ΔBICc (Ref − Test)", f"{d_bicc:+.2f}", delta=f"BICc Test: {h_test['bicc']:.2f}")
+
+            if ref_idx != test_idx:
+                if d_ofv > 0 and df_diff > 0:
+                    p_lrt = float(chi2.sf(d_ofv, df_diff))
+                    sig_msg = "có ý nghĩa thống kê rất cao (p < 0.01)" if p_lrt < 0.01 else ("có ý nghĩa thống kê (p < 0.05)" if p_lrt < 0.05 else "chưa đạt ngưỡng ý nghĩa thống kê (p ≥ 0.05)")
+                    st.markdown(f"**Nhận xét LRT:** ΔOFV = **{d_ofv:+.2f}** (Δdf = {df_diff}, $\\chi^2$ p = **{p_lrt:.2e}**) → Giảm OFV {sig_msg}.")
+                elif d_ofv > 0:
+                    st.markdown(f"**Nhận xét:** Mô hình Test giảm được **{d_ofv:.2f}** đơn vị OFV so với Reference.")
+                elif d_ofv < 0:
+                    st.warning(f"OFV tăng **{abs(d_ofv):.2f}** đơn vị so với Reference (Test fit kém hơn Reference).")
+
+            hist_rows = []
+            for idx_h, h in enumerate(saem_hist):
+                d_vs_ref = h_ref["ofv"] - h["ofv"]
+                hist_rows.append({
+                    "Run": f"#{h['run_num']}",
+                    "Thời gian": h["timestamp"],
+                    "Nguồn": h["source"],
+                    "Mô hình": h["model_name"],
+                    "Covariates": h["covariates_str"],
+                    "OFV (-2LL)": round(h["ofv"], 2),
+                    "ΔOFV vs Ref": round(d_vs_ref, 2),
+                    "AIC": round(h["aic"], 2),
+                    "BIC": round(h["bic"], 2),
+                    "BICc": round(h["bicc"], 2),
+                })
+            st.dataframe(pd.DataFrame(hist_rows), hide_index=True, width="stretch")
+
+            x_labels = [f"#{h['run_num']}<br>{h['covariates_str']}" for h in saem_hist]
+            ofv_vals = [h["ofv"] for h in saem_hist]
+            d_ofv_vals = [h_ref["ofv"] - h["ofv"] for h in saem_hist]
+            min_ofv = min(ofv_vals)
+
+            bar_colors_ofv = ["#1565c0" if abs(v - min_ofv) < 1e-6 else "#94a3b8" for v in ofv_vals]
+            bar_colors_dofv = [
+                "#16a34a" if dv >= 3.84 else ("#dc2626" if dv < 0 else "#f59e0b")
+                for dv in d_ofv_vals
+            ]
+
+            fig_ofv = make_subplots(
+                rows=1, cols=2,
+                subplot_titles=("OFV (-2LL) giữa các lần chạy (Thấp hơn = Tốt hơn)", f"ΔOFV so với Reference #{h_ref['run_num']} (Cao hơn = Giảm OFV mạnh hơn)")
+            )
+            fig_ofv.add_trace(
+                go.Bar(
+                    x=x_labels, y=ofv_vals, marker_color=bar_colors_ofv,
+                    text=[f"{v:.2f}" for v in ofv_vals], textposition="outside",
+                    name="OFV (-2LL)", showlegend=False
+                ),
+                row=1, col=1
+            )
+            fig_ofv.add_trace(
+                go.Bar(
+                    x=x_labels, y=d_ofv_vals, marker_color=bar_colors_dofv,
+                    text=[f"{dv:+.2f}" for dv in d_ofv_vals], textposition="outside",
+                    name="ΔOFV", showlegend=False
+                ),
+                row=1, col=2
+            )
+            fig_ofv.add_hline(y=3.84, line_dash="dash", line_color="#16a34a", annotation_text="p=0.05 (3.84)", row=1, col=2)
+            fig_ofv.add_hline(y=6.63, line_dash="dot", line_color="#15803d", annotation_text="p=0.01 (6.63)", row=1, col=2)
+            y_min_ofv = min(ofv_vals) - max(5.0, (max(ofv_vals) - min(ofv_vals)) * 0.25)
+            y_max_ofv = max(ofv_vals) + max(5.0, (max(ofv_vals) - min(ofv_vals)) * 0.25)
+            fig_ofv.update_yaxes(range=[y_min_ofv, y_max_ofv], title_text="OFV (-2LL)", row=1, col=1)
+            fig_ofv.update_yaxes(title_text="ΔOFV (OFV_ref − OFV)", row=1, col=2)
+            fig_ofv.update_layout(height=420, template="plotly_white", margin=dict(t=55, b=40))
+            st.plotly_chart(fig_ofv, width="stretch", key="fig_saem_ofv_comparison")
+
+            if st.button("Xóa lịch sử so sánh OFV", type="secondary", key="btn_clear_saem_history"):
+                st.session_state["saem_history"] = []
+                record_saem_run(res, source="SAEM")
                 save_current_session()
                 st.rerun()
 
@@ -1438,6 +1567,7 @@ def show_fit(res, clinical_data=None):
                         st.session_state["saved_models_res"] = {}
                     st.session_state["saved_models_res"][m_cur] = new_res
                     st.session_state["res"] = new_res
+                    record_saem_run(new_res, source="Proposal")
                     st.session_state.pop("vpc", None)
                     save_current_session()
                     st.rerun()
@@ -1710,6 +1840,51 @@ def auto_estimate_initial_params(clinical_data, model_name):
 SESSION_CACHE_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".simdx_session_cache.pkl"))
 
 
+def record_saem_run(res, source="SAEM", update_last_if_same=False):
+    """Ghi nhận tóm tắt một lần chạy SAEM vào lịch sử để so sánh ΔOFV giữa các mô hình covariate."""
+    if not isinstance(res, dict) or "ic" not in res:
+        return
+    ic = res["ic"]
+    cov_model = res.get("cov_model", {}) or {}
+    cov_pairs = [f"{p}~{c}" for p, cs in cov_model.items() for c in cs]
+    cov_str = ", ".join(cov_pairs) if cov_pairs else "Base (None)"
+    n_cov_params = len(cov_pairs)
+    history = st.session_state.get("saem_history")
+    if not isinstance(history, list):
+        history = []
+
+    if update_last_if_same and history:
+        last = history[-1]
+        if last.get("model_name") == res.get("model_name", "") and last.get("covariates_str") == cov_str:
+            last["ofv"] = float(ic["m2ll"])
+            last["aic"] = float(ic["aic"])
+            last["bic"] = float(ic["bic"])
+            last["bicc"] = float(ic["bicc"])
+            last["mc_se"] = float(ic.get("mc_se", 0.0))
+            st.session_state["saem_history"] = history
+            return
+
+    run_num = (history[-1]["run_num"] + 1) if history else 1
+    entry = {
+        "run_num": run_num,
+        "label": f"#{run_num} [{source}] {cov_str}",
+        "timestamp": datetime.now().strftime("%H:%M:%S"),
+        "source": source,
+        "model_name": res.get("model_name", "Mô hình"),
+        "covariates_str": cov_str,
+        "cov_pairs": cov_pairs,
+        "n_cov_params": n_cov_params,
+        "error_model": res.get("error_model", "combined"),
+        "ofv": float(ic["m2ll"]),
+        "aic": float(ic["aic"]),
+        "bic": float(ic["bic"]),
+        "bicc": float(ic["bicc"]),
+        "mc_se": float(ic.get("mc_se", 0.0)),
+    }
+    history.append(entry)
+    st.session_state["saem_history"] = history
+
+
 def save_current_session():
     """Lưu tự động toàn bộ trạng thái phiên làm việc (Dữ liệu, Mô hình, Kết quả SAEM) ra file cache."""
     try:
@@ -1721,6 +1896,7 @@ def save_current_session():
             "model_confirmed_for": st.session_state.get("model_confirmed_for"),
             "saved_models_res": st.session_state.get("saved_models_res", {}),
             "res": st.session_state.get("res"),
+            "saem_history": st.session_state.get("saem_history", []),
             "nav_step": st.session_state.get("nav_step", "1. Data")
         }
         with open(SESSION_CACHE_FILE, "wb") as f:
@@ -1752,7 +1928,7 @@ def reset_entire_session():
             os.remove(SESSION_CACHE_FILE)
         except Exception:
             pass
-    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag"]:
+    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "saem_history", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag"]:
         st.session_state.pop(k, None)
     st.session_state["pending_nav_step"] = "1. Data"
 
@@ -2251,6 +2427,7 @@ output = {{Cc}}
                             st.session_state["saved_models_res"] = {}
                         st.session_state["saved_models_res"][model_name] = res
                         st.session_state["res"] = res
+                        record_saem_run(res, source="SAEM")
                         st.session_state["settings_changed_warning"] = False
                         st.session_state.pop("vpc", None)
                         save_current_session()
@@ -2283,6 +2460,7 @@ output = {{Cc}}
                             st.session_state["saved_models_res"] = {}
                         st.session_state["saved_models_res"][model_name] = res
                         st.session_state["res"] = res
+                        record_saem_run(res, source="Auto-SCM")
                         st.session_state["settings_changed_warning"] = False
                         st.session_state.pop("vpc", None)
                         save_current_session()
