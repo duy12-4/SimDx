@@ -444,6 +444,114 @@ def estimates_table(res):
     return pd.DataFrame(rows)
 
 
+def render_monolix_pop_table(res):
+    """Render bảng Population Parameter Estimates theo đúng bố cục và màu sắc của Monolix."""
+    names = res["names"]
+    fixed_rows, omega_rows, err_rows = [], [], []
+
+    def _fmt_num(x, digits=2):
+        if x is None or not np.isfinite(x):
+            return "—"
+        if abs(x) > 0 and abs(x) < 0.05:
+            return f"{x:.3g}"
+        return f"{x:.{digits}f}"
+
+    def _fmt_rse(x):
+        if x is None or not np.isfinite(x):
+            return "—"
+        return f"{x:.1f}" if x >= 10 else f"{x:.2f}"
+
+    for lab, (est, se) in res["fim"].items():
+        if lab in names:
+            val = float(np.exp(est))
+            s = float(np.exp(est) * se) if np.isfinite(se) else np.nan
+            rse = float(100 * se) if np.isfinite(se) else np.nan
+            p25 = float(np.exp(est - 1.96 * se)) if np.isfinite(se) else np.nan
+            p975 = float(np.exp(est + 1.96 * se)) if np.isfinite(se) else np.nan
+            mlx_name = f"{'Cl' if lab == 'CL' else lab}_pop"
+            fixed_rows.append((mlx_name, _fmt_num(val), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
+        elif lab.startswith("beta_"):
+            cov = lab.rsplit("_", 1)[-1]
+            p_base = lab[5:-len(cov) - 1]
+            p_disp = "Cl" if p_base == "CL" else p_base
+            val = float(est)
+            s = float(se) if np.isfinite(se) else np.nan
+            rse = float(100 * se / max(abs(est), 1e-9)) if np.isfinite(se) else np.nan
+            p25 = float(est - 1.96 * se) if np.isfinite(se) else np.nan
+            p975 = float(est + 1.96 * se) if np.isfinite(se) else np.nan
+            mlx_name = f"beta_{p_disp}_{cov}"
+            fixed_rows.append((mlx_name, _fmt_num(val), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
+        elif lab.startswith("omega_"):
+            p_base = lab[6:]
+            p_disp = "Cl" if p_base == "CL" else p_base
+            val = float(est)
+            cv_pct = float(np.sqrt(max(np.exp(val ** 2) - 1.0, 0.0)) * 100.0)
+            s = float(se) if np.isfinite(se) else np.nan
+            rse = float(100 * se / max(abs(est), 1e-9)) if np.isfinite(se) else np.nan
+            p25 = float(max(0.0, est - 1.96 * se)) if np.isfinite(se) else np.nan
+            p975 = float(est + 1.96 * se) if np.isfinite(se) else np.nan
+            omega_rows.append((f"omega_{p_disp}", _fmt_num(val), _fmt_num(cv_pct), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
+        else:
+            val = float(est)
+            s = float(se) if np.isfinite(se) else np.nan
+            rse = float(100 * se / max(abs(est), 1e-9)) if np.isfinite(se) else np.nan
+            p25 = float(max(0.0, est - 1.96 * se)) if np.isfinite(se) else np.nan
+            p975 = float(est + 1.96 * se) if np.isfinite(se) else np.nan
+            err_rows.append((lab, _fmt_num(val), _fmt_num(s), _fmt_rse(rse), _fmt_num(p25), _fmt_num(p975)))
+
+    html = ["""
+    <style>
+    .mlx-table { width: 100%; border-collapse: collapse; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; margin: 8px 0 14px 0; }
+    .mlx-table th, .mlx-table td { padding: 7px 12px; border-bottom: 1px solid #e5e7eb; }
+    .mlx-top-hdr { background: #4b5563; color: #ffffff; font-weight: 700; text-align: center; }
+    .mlx-sub-hdr { background: #8c8f94; color: #ffffff; font-weight: 700; text-align: right; }
+    .mlx-sec-hdr { background: #52525b; color: #ffffff; font-weight: 700; text-align: center; }
+    .mlx-param-col { background: #8c8f94; color: #ffffff; font-weight: 700; text-align: center; width: 24%; }
+    .mlx-num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; color: #111827; }
+    .mlx-row-even { background: #f3f4f6; }
+    .mlx-row-odd { background: #ffffff; }
+    </style>
+    <table class="mlx-table">
+      <thead>
+        <tr>
+          <th style="background:#ffffff;border:none;"></th>
+          <th style="background:#ffffff;color:#111827;font-weight:700;text-align:right;border:none;">VALUE</th>
+          <th class="mlx-top-hdr" colspan="4">LINEARIZATION (EBE)</th>
+        </tr>
+        <tr>
+          <th style="background:#ffffff;border:none;"></th>
+          <th style="background:#ffffff;border:none;"></th>
+          <th class="mlx-sub-hdr">S.E.</th>
+          <th class="mlx-sub-hdr">R.S.E.(%)</th>
+          <th class="mlx-sub-hdr">P2.5</th>
+          <th class="mlx-sub-hdr">P97.5</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td class="mlx-sec-hdr" colspan="6">Fixed Effects</td></tr>
+    """]
+
+    for i, (nm, v, s, rse, p25, p975) in enumerate(fixed_rows):
+        cls = "mlx-row-even" if i % 2 == 0 else "mlx-row-odd"
+        html.append(f'<tr class="{cls}"><td class="mlx-param-col">{nm}</td><td class="mlx-num">{v}</td><td class="mlx-num">{s}</td><td class="mlx-num">{rse}</td><td class="mlx-num">{p25}</td><td class="mlx-num">{p975}</td></tr>')
+
+    if omega_rows:
+        html.append('<tr><td class="mlx-sec-hdr" colspan="6">Standard Deviation of the Random Effects</td></tr>')
+        html.append('<tr><td class="mlx-param-col"></td><td class="mlx-sub-hdr" colspan="5" style="text-align:left;padding-left:18px;">Value &nbsp;&nbsp;&nbsp; C.V.(%)</td></tr>')
+        for i, (nm, v, cv, s, rse, p25, p975) in enumerate(omega_rows):
+            cls = "mlx-row-even" if i % 2 == 0 else "mlx-row-odd"
+            html.append(f'<tr class="{cls}"><td class="mlx-param-col">{nm}</td><td class="mlx-num">{v} &nbsp; <span style="color:#4b5563;">({cv}%)</span></td><td class="mlx-num">{s}</td><td class="mlx-num">{rse}</td><td class="mlx-num">{p25}</td><td class="mlx-num">{p975}</td></tr>')
+
+    if err_rows:
+        html.append('<tr><td class="mlx-sec-hdr" colspan="6">Error Model Parameters</td></tr>')
+        for i, (nm, v, s, rse, p25, p975) in enumerate(err_rows):
+            cls = "mlx-row-even" if i % 2 == 0 else "mlx-row-odd"
+            html.append(f'<tr class="{cls}"><td class="mlx-param-col">{nm}</td><td class="mlx-num">{v}</td><td class="mlx-num">{s}</td><td class="mlx-num">{rse}</td><td class="mlx-num">{p25}</td><td class="mlx-num">{p975}</td></tr>')
+
+    html.append("</tbody></table>")
+    return "\n".join(html)
+
+
 def convergence_figure(res):
     h, names, k1 = res["history"], res["names"], res["n_iter1"]
     truth = res.get("truth", {})
@@ -1174,10 +1282,17 @@ def show_fit(res, clinical_data=None):
     ])
 
     with res_t1:
-        header("Ước lượng tham số (SE/RSE: FIM tuyến tính hoá quanh EBE)")
+        c_hdr1, c_hdr2 = st.columns([2.2, 1.0])
+        with c_hdr1:
+            header("Ước lượng tham số (SE/RSE: FIM tuyến tính hoá quanh EBE)")
+        with c_hdr2:
+            monolix_view = st.toggle("Hiển thị kiểu Monolix", value=False, key="pop_param_monolix_view")
         if any(np.isnan(v[1]) for v in res["fim"].values()):
             st.warning("Hessian không xác định dương → không tính được SE.")
-        st.dataframe(estimates_table(res), width="stretch")
+        if monolix_view:
+            st.markdown(render_monolix_pop_table(res), unsafe_allow_html=True)
+        else:
+            st.dataframe(estimates_table(res), width="stretch")
         c = st.columns(4)
         mc_se_str = f" (MC-SE: ±{ic['mc_se']:.2f})" if "mc_se" in ic and ic["mc_se"] > 0 else ""
         c[0].metric("−2LL (IS)", f"{ic['m2ll']:.2f}{mc_se_str}")
@@ -2390,10 +2505,25 @@ output = {{Cc}}
 
                     # Cài đặt thuật toán SAEM và Nút chạy đặt ở chân cột biểu đồ
                     header(f"Chạy ước lượng SAEM: {model_name}")
+                    c_pre1, c_pre2 = st.columns(2)
+                    if c_pre1.button("Preset Nhanh (250/150 × 1 chain)", key="btn_preset_fast_saem", use_container_width=True):
+                        st.session_state["main_k1"] = 250
+                        st.session_state["main_k2"] = 150
+                        st.session_state["main_chains"] = 1
+                        st.rerun()
+                    if c_pre2.button("Preset Chuẩn Monolix (300/150 × 3 chains, Baseline)", key="btn_preset_monolix_saem", use_container_width=True):
+                        st.session_state["main_k1"] = 300
+                        st.session_state["main_k2"] = 150
+                        st.session_state["main_chains"] = 3
+                        st.session_state["main_cov_mode"] = "baseline"
+                        st.rerun()
+                    st.session_state.setdefault("main_k1", 250)
+                    st.session_state.setdefault("main_k2", 150)
+                    st.session_state.setdefault("main_chains", 1)
                     c_saem1, c_saem2, c_saem3, c_saem4 = st.columns(4)
-                    n_iter1 = c_saem1.slider("K1 (Exploratory)", 50, 600, 250, 50, key="main_k1")
-                    n_iter2 = c_saem2.slider("K2 (Smoothing)", 25, 400, 150, 25, key="main_k2")
-                    n_chains = c_saem3.slider("Chains", 1, 3, 1, key="main_chains")
+                    n_iter1 = c_saem1.slider("K1 (Exploratory)", 50, 600, step=50, key="main_k1")
+                    n_iter2 = c_saem2.slider("K2 (Smoothing)", 25, 400, step=25, key="main_k2")
+                    n_chains = c_saem3.slider("Chains", 1, 3, key="main_chains")
                     fit_seed = c_saem4.number_input("Seed", 0, 9999, 42, key="main_seed")
 
                     c_run1, c_run2 = st.columns(2)
@@ -2548,17 +2678,44 @@ output = {{Cc}}
                     with st.expander("Add Covariate — Chuẩn hóa giá trị tham chiếu log(Cov / Ref)", expanded=False):
                         cont_covs = [c for c in ordered_covs if clinical_data.get("cov_types", {}).get(c) == "continuous"]
                         if cont_covs:
+                            norm_method = st.radio(
+                                "Phương pháp tính Ref mặc định",
+                                ["Median (Trung vị)", "Weighted Mean (Chuẩn Monolix logt)"],
+                                horizontal=True,
+                                key="cov_norm_method_radio"
+                            )
+                            if st.button("Áp dụng phương pháp chuẩn hóa cho tất cả biến liên tục", key="btn_apply_norm_all", use_container_width=True):
+                                bdf_cur = clinical_data.get("baseline_cov")
+                                if bdf_cur is not None:
+                                    w_sub = np.sum(clinical_data["mask"], axis=1).astype(float)
+                                    new_refs = {}
+                                    for cc in cont_covs:
+                                        col_key = cc if cc in bdf_cur.columns else f"{cc}_base"
+                                        if col_key in bdf_cur.columns:
+                                            vals_c = pd.to_numeric(bdf_cur[col_key], errors="coerce").values
+                                            valid_m = np.isfinite(vals_c) & (vals_c > 0)
+                                            if np.any(valid_m):
+                                                if "Weighted Mean" in norm_method:
+                                                    w_v = w_sub[valid_m] if len(w_sub) == len(vals_c) else np.ones(np.sum(valid_m))
+                                                    new_refs[cc] = float(np.exp(np.sum(w_v * np.log(vals_c[valid_m])) / max(np.sum(w_v), 1e-9)))
+                                                else:
+                                                    new_refs[cc] = float(np.median(vals_c[valid_m]))
+                                    clinical_data["custom_ref_medians"] = new_refs
+                                    st.session_state["clinical_data"] = clinical_data
+                                    save_current_session()
+                                    st.success(f"Đã cập nhật Ref cho {len(new_refs)} biến theo {norm_method}!")
+
                             c_ref1, c_ref2 = st.columns([1.4, 1.0])
                             ref_cov = c_ref1.selectbox("Biến liên tục", cont_covs, key="custom_ref_cov_sel")
                             bdf_cur = clinical_data.get("baseline_cov")
                             def_med = float(np.nanmedian(pd.to_numeric(bdf_cur[ref_cov if ref_cov in bdf_cur.columns else f"{ref_cov}_base"], errors="coerce"))) if bdf_cur is not None else 70.0
                             cur_custom = clinical_data.get("custom_ref_medians", {}).get(ref_cov, def_med)
-                            new_ref_val = c_ref2.number_input("Giá trị tham chiếu (Ref)", 0.1, 1000.0, float(round(cur_custom, 1)), 1.0, key="custom_ref_val_input")
+                            new_ref_val = c_ref2.number_input("Giá trị tham chiếu (Ref)", 0.1, 1000.0, float(round(cur_custom, 2)), 1.0, key="custom_ref_val_input")
                             if st.button("Áp dụng giá trị tham chiếu", key="btn_apply_custom_ref", use_container_width=True):
                                 clinical_data.setdefault("custom_ref_medians", {})[ref_cov] = float(new_ref_val)
                                 st.session_state["clinical_data"] = clinical_data
                                 save_current_session()
-                                st.success(f"Đã đặt chuẩn hóa `log({ref_cov} / {new_ref_val:.1f})`!")
+                                st.success(f"Đã đặt chuẩn hóa `log({ref_cov} / {new_ref_val:.2f})`!")
                         else:
                             st.info("Chưa có biến liên tục nào được kích hoạt.")
 
