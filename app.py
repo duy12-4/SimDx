@@ -1157,16 +1157,12 @@ Theo hướng dẫn của **FDA (2022)** và **EMA (2007)** [35], [40], cần k�
 def show_fit(res, clinical_data=None):
     if st.session_state.get("settings_changed_warning", False):
         st.warning("**Project settings changed. These results are inconsistent.** Cấu hình mô hình ở Tab 2 vừa được cập nhật theo Proposal — vui lòng chạy lại SAEM để đồng bộ kết quả mới.")
-    st.info(f"**Mô hình Dược động học vừa ước lượng:** `{res.get('model_name', 'Mô hình')}`")
     ic = res["ic"]
     bad = [(lab, r) for lab, ok, r in pk.convergence_report(res) if not ok]
     if bad:
         st.warning("Pha 2 chưa ổn định (trung bình nửa đầu và nửa sau lệch > 5%): "
                    + ", ".join(f"{lab} ({r:.0%})" for lab, r in bad)
                    + ". Hãy tăng số vòng lặp hoặc số chain.")
-    else:
-        st.markdown('<div class="convergence-box">Các tham số ổn định ở pha smoothing (trôi < 5%)</div>',
-                    unsafe_allow_html=True)
 
     res_t1, res_t2, res_t_ll, res_t3, res_t4 = st.tabs([
         "POP.PARAM",
@@ -1188,13 +1184,10 @@ def show_fit(res, clinical_data=None):
         c[2].metric("BIC", f"{ic['bic']:.1f}")
         c[3].metric("BICc", f"{ic['bicc']:.1f}")
 
-        st.info("Hệ phương trình Dược động học Quần thể (3-Tier NLME), các chỉ số thẩm định và tài liệu lý thuyết xem tại tab **'7. Model Equations (Phương trình PopPK)'**.")
-
         header("SAEM Convergence Traces")
         st.plotly_chart(convergence_figure(res), width="stretch", key="fig_saem_convergence")
 
         header("Đánh giá Độ tin cậy Tham số: Bootstrap Module (Monolix 2024)")
-        st.info("Module Non-parametric Bootstrap lấy mẫu lại theo bệnh nhân để tính khoảng tin cậy 95% Bootstrap CI thực tế.")
         c_b1, c_b2 = st.columns([1, 1])
         n_boot = c_b1.slider("Số mẫu lặp lại (Bootstrap Replicates)", 5, 30, 10, 5, key="n_boot_slider")
         if c_b2.button("Chạy Non-parametric Bootstrap", key="btn_run_bootstrap"):
@@ -1292,8 +1285,6 @@ def show_fit(res, clinical_data=None):
             c_e3.metric("Condition Number (MAX/MIN)", f"{cond_num:.2f}")
             if cond_num > 100:
                 st.warning(f"Condition Number = {cond_num:.1f} (> 100): Dấu hiệu mô hình bị quá tham số hóa (over-parameterized) hoặc có biến đồng ảnh hưởng dư thừa.")
-            else:
-                st.success(f"Condition Number = {cond_num:.2f} (< 100): Ma trận thông tin Fisher (FIM) ổn định tốt.")
 
     with res_t_ll:
         header("Estimated log-likelihood and information criteria (IMPORTANCE SAMPLING)")
@@ -1986,13 +1977,10 @@ def main():
             c[2].metric("Tổng số liều", sum(len(d) for d in clinical_data["sub_doses"].values()))
             c[3].metric("Thời gian truyền tinf", f"{clinical_data.get('tinf', 1.0):.1f} h")
 
-            st.markdown('<div class="convergence-box"><b>Gate G4 Strictly Verified:</b> Đã kiểm tra tính hợp lệ dữ liệu. Không có bản ghi trùng lặp (ID, Time).</div>', unsafe_allow_html=True)
-
             # ── ĐỊNH NGHĨA VAI TRÒ CỘT DỮ LIỆU (COLUMN MAPPING CHUẨN MONOLIX) ──
             cov_types = clinical_data.get("cov_types", clinical_data.get("detected_covariates", {}))
             if cov_types:
                 with st.expander("Định nghĩa Vai trò Cột Dữ liệu (Column Mapping — Chuẩn Monolix: Continuous / Categorical / Ignore)", expanded=True):
-                    st.caption("Tự động nhận diện mọi cột biến đồng ảnh hưởng trong file (bao gồm `GEN`, `Albumin`, `Bilirubin`, `CLCr_CG`, `TBW`...). Bạn có thể chuyển đổi qua lại giữa Biến liên tục (Continuous), Biến phân loại (Categorical) hoặc Bỏ qua (Ignore).")
                     role_label_map = {
                         "continuous": "Continuous Covariate",
                         "categorical": "Categorical Covariate",
@@ -2037,13 +2025,9 @@ def main():
                         save_current_session()
 
             # Nút chuyển nhanh sang Bước 2
-            c_go1, c_go2 = st.columns([1.5, 1])
-            with c_go1:
-                st.success("Dữ liệu đã sẵn sàng! Chuyển sang bước cấu hình mô hình và chạy ước lượng SAEM.")
-            with c_go2:
-                if st.button("Tiếp tục: Cấu hình & Chạy SAEM →", type="primary", use_container_width=True, key="btn_goto_saem"):
-                    st.session_state["pending_nav_step"] = "2. SAEM Estimation & Initial Estimates"
-                    st.rerun()
+            if st.button("Tiếp tục: Cấu hình & Chạy SAEM →", type="primary", use_container_width=True, key="btn_goto_saem"):
+                st.session_state["pending_nav_step"] = "2. SAEM Estimation & Initial Estimates"
+                st.rerun()
 
             if clinical_data.get("outliers"):
                 st.markdown('<div class="outlier-box"><b>Các điểm ngoại lai (Outliers) được đánh dấu cờ (Flagged):</b> Giữ nguyên 100% trong phân tích theo chuẩn quy trình lâm sàng, không xóa hoặc winsorize.</div>', unsafe_allow_html=True)
@@ -2087,7 +2071,6 @@ def main():
             st.plotly_chart(fig, width="stretch")
 
             header("Phân tích Phi khoang (PKanalix NCA Module)")
-            st.info("Phương pháp hình thang (Trapezoidal Rule) ước lượng tự động các thông số dược động học phi khoang không phụ thuộc giả định mô hình, hỗ trợ kiểm tra dữ liệu và khởi tạo thông số ban đầu.")
             df_ind_nca, df_sum_nca = compute_nca(clinical_data)
             if df_sum_nca is not None:
                 st.dataframe(df_sum_nca, width="stretch")
@@ -2189,8 +2172,6 @@ output = {{Cc}}
             with c_act1:
                 if not is_model_confirmed:
                     st.info("Vui lòng nhấn **'Xác nhận chọn mô hình này'** để hệ thống khởi tạo tham số và mở khóa bảng điều khiển SAEM.")
-                else:
-                    st.success(f"Đã chọn mô hình: **{model_name}**. Bảng điều khiển khởi tạo tham số và SAEM bên dưới đã sẵn sàng.")
 
             with c_act2:
                 btn_lbl = "Đổi sang mô hình khác" if is_model_confirmed else "Xác nhận chọn mô hình này →"
@@ -2413,7 +2394,6 @@ output = {{Cc}}
             show_fit(res, clinical_data)
             st.markdown("---")
             header("Lưu trữ & Xuất Dữ liệu Phiên làm việc (Session Export)")
-            st.success(f"Dữ liệu tập tin (**{st.session_state.get('loaded_data_name', 'Dataset')}**) và kết quả ước lượng SAEM cho mô hình **{res.get('model_name', '')}** đã được lưu trữ an toàn trong phiên làm việc.")
             c_exp1, c_exp2, c_exp3 = st.columns(3)
             with c_exp1:
                 df_est = estimates_table(res)
@@ -2464,8 +2444,6 @@ output = {{Cc}}
                 time_col = "TIME" if "TIME" in flagged.columns else "Time"
                 cols_to_show = [c for c in ["ID", time_col, "DV", "PRED", "IPRED", "IWRES", "NPDE"] if c in flagged.columns]
                 st.dataframe(flagged[cols_to_show], width="stretch")
-            else:
-                st.markdown('<div class="convergence-box">Tuyệt vời: Không có điểm quan sát nào có |IWRES| > 3 hoặc |NPDE| > 3. Dữ liệu khớp rất tốt với mô hình.</div>', unsafe_allow_html=True)
 
     # ── MÀN HÌNH 5: INDIVIDUAL FITS (EBE) ──
     elif current_tab == "5. Individual fits (EBE)":
@@ -2632,7 +2610,6 @@ output = {{Cc}}
                 st.plotly_chart(vpc_figure(v, None if pc else res["diag"]["table"]), width="stretch")
 
             header("Mô phỏng Phác đồ Điều trị Lâm sàng & Đích TDM (Simulx Module)")
-            st.info("Mô phỏng động học nồng độ theo thời gian cho phác đồ đa liều dựa trên mô hình quần thể, đánh giá tỷ lệ đạt nồng độ đáy mục tiêu (15 - 20 mg/L) và AUC24/MIC ≥ 400.")
             
             c_p1, c_p2, c_p3 = st.columns(3)
             p_tbw = c_p1.number_input("Cân nặng TBW (kg)", 30.0, 150.0, 60.0, 5.0, key="sim_tbw")
@@ -2695,7 +2672,6 @@ output = {{Cc}}
                 st.markdown('<div class="outlier-box">CẢNH BÁO DƯỚI ĐÍCH ĐIỀU TRỊ: Nồng độ đáy < 15 mg/L hoặc AUC24/MIC < 400, có nguy cơ thất bại điều trị hoặc chọn lọc vi khuẩn kháng thuốc. Khuyến cáo tăng liều hoặc rút ngắn khoảng cách đưa liều.</div>', unsafe_allow_html=True)
 
             header("Mã nguồn R Tự động phục vụ Nghiên cứu Khoa học (Reproducible R Script)")
-            st.info("Xuất trọn bộ mã nguồn phân tích R chuẩn mực để đính kèm bài báo khoa học hoặc nghiệm thu đề tài, tương thích với RStudio.")
             r_code = generate_r_script(res)
             st.download_button("Tải file R Script Phân tích (SimDx_analysis.R)", r_code, "SimDx_analysis.R", "text/plain", key="btn_download_r_script")
 
