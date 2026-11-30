@@ -561,6 +561,8 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
             else:
                 d_val = float(dose[m, 0] if hasattr(dose, 'shape') and dose.ndim > 1 else (dose[m] if hasattr(dose, '__len__') else dose))
                 d_list = [(0.0, d_val, default_tinf)]
+            if "Bolus" in model_name:
+                d_list = [(d[0], d[1], 0.01) for d in d_list]
                 
             t_row = t[m] if hasattr(t, "shape") and t.ndim > 1 else t
             
