@@ -89,7 +89,7 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
         parsed_df[col] = parsed_df[col].replace(".", np.nan)
 
     # Convert core numeric columns
-    core_event_cols = ["ID", "Time", "Amount", "DV", "EVID", "TINFUSION", "TINF"]
+    core_event_cols = ["ID", "Time", "Amount", "DV", "EVID", "TINFUSION", "TINF", "RATE"]
     for col in core_event_cols:
         if col in parsed_df.columns:
             parsed_df[col] = pd.to_numeric(parsed_df[col], errors="coerce")
@@ -191,9 +191,30 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
     for sid in unique_ids:
         sdf = parsed_df[parsed_df["ID"] == sid].sort_values("Time")
         
-        # Doses
+        # Doses (ưu tiên TINFUSION / TINF / RATE theo từng dòng nếu có trong file)
         d_rows = sdf[sdf["Amount"].notna() & (sdf["Amount"] > 0)]
-        d_list = [(float(r["Time"]), float(r["Amount"]), float(tinf)) for _, r in d_rows.iterrows()]
+        d_list = []
+        for _, r in d_rows.iterrows():
+            amt_val = float(r["Amount"])
+            tinf_row = float(tinf)
+            for tcol in ["TINFUSION", "TINF"]:
+                if tcol in r.index and pd.notna(r[tcol]):
+                    try:
+                        v_ti = float(r[tcol])
+                        if v_ti > 0:
+                            tinf_row = v_ti
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            else:
+                if "RATE" in r.index and pd.notna(r["RATE"]):
+                    try:
+                        v_rate = float(r["RATE"])
+                        if v_rate > 0:
+                            tinf_row = amt_val / v_rate
+                    except (TypeError, ValueError):
+                        pass
+            d_list.append((float(r["Time"]), amt_val, tinf_row))
         sub_doses[sid] = d_list
 
         # Observations
