@@ -639,22 +639,67 @@ def gof_figure(dg):
 
 def vpc_figure(v, raw_points):
     fig = go.Figure()
-    colors = {5: "31,119,180", 50: "214,39,40", 95: "31,119,180"}
-    for q in (5, 50, 95):
-        x = list(v["TIME"]) + list(v["TIME"][::-1])
-        fig.add_trace(go.Scatter(x=x, y=list(v[f"hi{q}"]) + list(v[f"lo{q}"][::-1]), fill="toself",
-                                 fillcolor=f"rgba({colors[q]},0.2)", line=dict(width=0),
-                                 name=f"CI mô phỏng p{q}", hoverinfo="skip"))
-        fig.add_trace(go.Scatter(x=v["TIME"], y=v[f"med{q}"], mode="lines",
-                                 line=dict(color=f"rgb({colors[q]})", dash="dash", width=1.5),
-                                 name=f"Median mô phỏng p{q}"))
-        fig.add_trace(go.Scatter(x=v["TIME"], y=v[f"obs{q}"], mode="lines+markers",
-                                 line=dict(color="black", width=2), name=f"Quan sát p{q}"))
+    q_list = (10, 50, 90) if "obs10" in v.columns else (5, 50, 95)
+    t_vals = list(v["TIME"])
+    t_poly = t_vals + t_vals[::-1]
+
+    for q in q_list:
+        fill_c = "rgba(255, 130, 130, 0.36)" if q == 50 else "rgba(100, 181, 246, 0.45)"
+        lbl = "90% PI (Median)" if q == 50 else f"90% PI (p{q})"
+        fig.add_trace(go.Scatter(
+            x=t_poly,
+            y=list(v[f"hi{q}"]) + list(v[f"lo{q}"][::-1]),
+            fill="toself",
+            fillcolor=fill_c,
+            line=dict(width=0),
+            name=lbl,
+            hoverinfo="skip"
+        ))
+
+    for q in q_list:
+        obs_y = np.asarray(v[f"obs{q}"], float)
+        lo_y = np.asarray(v[f"lo{q}"], float)
+        hi_y = np.asarray(v[f"hi{q}"], float)
+        out_mask = (obs_y < lo_y) | (obs_y > hi_y)
+
+        # Tô đỏ vùng lệch khỏi prediction interval (giống Monolix outlier region)
+        if np.any(out_mask):
+            bound_y = np.where(obs_y < lo_y, lo_y, np.where(obs_y > hi_y, hi_y, obs_y))
+            fig.add_trace(go.Scatter(
+                x=t_poly,
+                y=list(obs_y) + list(bound_y[::-1]),
+                fill="toself",
+                fillcolor="rgba(220, 38, 38, 0.65)",
+                line=dict(width=0),
+                name=f"Outlier p{q}",
+                showlegend=False,
+                hoverinfo="skip"
+            ))
+
+        fig.add_trace(go.Scatter(
+            x=t_vals,
+            y=obs_y,
+            mode="lines+markers",
+            line=dict(color="#1f77b4", width=2),
+            marker=dict(color="#1f77b4", size=6),
+            name=f"Quan sát p{q}"
+        ))
+
+        if np.any(out_mask):
+            fig.add_trace(go.Scatter(
+                x=np.asarray(t_vals)[out_mask],
+                y=obs_y[out_mask],
+                mode="markers",
+                marker=dict(color="#ffffff", size=9, line=dict(color="#dc2626", width=2.2)),
+                name=f"Ngoài CI p{q}"
+            ))
+
     if raw_points is not None:
         fig.add_trace(go.Scatter(x=raw_points["TIME"], y=raw_points["DV"], mode="markers",
-                                 marker=dict(color="gray", size=4, opacity=0.35), name="Quan sát"))
-    fig.update_layout(title="VPC (5/50/95%, CI 90% của percentile)", xaxis_title="Time (h)",
-                      yaxis_title="Concentration (mg/L)", height=480, template="plotly_white")
+                                 marker=dict(color="gray", size=4, opacity=0.35), name="Dữ liệu DV"))
+    pi_str = "/".join(str(q) for q in q_list)
+    fig.update_layout(title=f"Visual Predictive Check (VPC {pi_str}%, CI 90% — Chuẩn Monolix)", xaxis_title="Time (h)",
+                      yaxis_title="DV (mg/L)", height=520, template="plotly_white")
     return fig
 
 
@@ -2900,10 +2945,12 @@ output = {{Cc}}
 
             header("Thẩm định Mô hình bằng Visual Predictive Check (VPC)")
             c1, c2, c3 = st.columns([1, 1, 1])
-            n_rep = c1.slider("Số lần mô phỏng quần thể", 10, 100, 50, 10, key="vpc_nrep")
-            pcorr = c2.checkbox("Prediction-corrected (pcVPC)", value=True, key="vpc_pcorr")
+            n_rep = c1.slider("Số lần mô phỏng quần thể", 10, 200, 100, 10, key="vpc_nrep")
+            pcorr = c2.checkbox("Prediction-corrected (pcVPC)", value=False, key="vpc_pcorr")
+            pi_opt = c3.selectbox("Phân vị VPC", ["10 / 50 / 90% (Chuẩn Monolix)", "5 / 50 / 95%"], key="vpc_pi_opt")
+            vpc_pi = (10, 50, 90) if "10" in pi_opt else (5, 50, 95)
             if st.button("Tạo biểu đồ VPC", type="primary", key="btn_run_vpc"):
-                st.session_state["vpc"] = (pk.run_vpc(res, n_rep=n_rep, pcorr=pcorr), pcorr)
+                st.session_state["vpc"] = (pk.run_vpc(res, n_rep=n_rep, pcorr=pcorr, pi=vpc_pi), pcorr)
             if "vpc" in st.session_state:
                 v, pc = st.session_state["vpc"]
                 st.plotly_chart(vpc_figure(v, None if pc else res["diag"]["table"]), width="stretch")
