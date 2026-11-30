@@ -921,13 +921,14 @@ def err_free(error_model):
 
 
 # ───────────────────────── SAEM ─────────────────────────
-def update_err(Sr2, Sf2, mask, err, error_model):
+def update_err(Sr2, Sf2, mask, err, error_model, S_rel2=None):
     """M-step sai số dư từ thống kê SA của (y-f)^2 và f^2 (không phụ thuộc sigma hiện tại)."""
     r2, f2 = Sr2[mask], Sf2[mask]
     if error_model == "constant":
         return np.array([np.sqrt(max(float(r2.mean()), 1e-8)), 0.0])
     if error_model == "proportional":
-        return np.array([0.0, np.sqrt(max(float(np.mean(r2 / np.maximum(f2, 1e-10))), 1e-8))])
+        rel = S_rel2[mask] if S_rel2 is not None else (r2 / np.maximum(f2, 1e-8))
+        return np.array([0.0, np.sqrt(max(float(np.mean(rel)), 1e-8))])
     if error_model == "combined1":
         f_vals = np.sqrt(np.maximum(f2, 0.0))
         def obj1(x):
@@ -989,7 +990,7 @@ def run_saem(data, model_name, init, cov_model, error_model="combined",
 
     c2, c3 = np.ones(P), 0.5                      # scale RW (nhân với omega), thích nghi ở pha 1
     S_xphi = [np.zeros(x.shape[1]) for x in X]
-    S_phi2, Sr2, Sf2 = np.zeros(P), np.zeros((N, T)), np.zeros((N, T))
+    S_phi2, Sr2, Sf2, S_rel2 = np.zeros(P), np.zeros((N, T)), np.zeros((N, T)), np.zeros((N, T))
     cm_sum, cm2_sum, n_cm = np.zeros((N, P)), np.zeros((N, P)), 0
     cond_samples_list = []
     sample_stride = max(n_iter2 // 10, 1)
@@ -998,7 +999,7 @@ def run_saem(data, model_name, init, cov_model, error_model="combined",
 
     for k in range(1, K + 1):
         phase1 = k <= n_iter1
-        gamma = 1.0 if phase1 else 1.0 / (k - n_iter1)
+        gamma = 1.0 if phase1 else 1.0 / ((k - n_iter1) ** 0.75)
 
         # ── E-step: kernel 1 (prior) x2 ──
         for _ in range(2):
@@ -1038,14 +1039,15 @@ def run_saem(data, model_name, init, cov_model, error_model="combined",
                     beta=beta, cov_model=cov_model, cov_mode=cov_mode, tinf=tinf)
         r2 = ((yM - f) ** 2 * mkM).reshape(C, N, T).mean(0)
         f2 = ((f ** 2) * mkM).reshape(C, N, T).mean(0)
-        Sr2, Sf2 = Sr2 + gamma * (r2 - Sr2), Sf2 + gamma * (f2 - Sf2)
+        rel2 = (((yM - f) ** 2 / np.maximum(f ** 2, 1e-8)) * mkM).reshape(C, N, T).mean(0)
+        Sr2, Sf2, S_rel2 = Sr2 + gamma * (r2 - Sr2), Sf2 + gamma * (f2 - Sf2), S_rel2 + gamma * (rel2 - S_rel2)
 
         # ── M-step ──
         for j in range(P):
             beta[j] = np.linalg.solve(XtX[j], S_xphi[j])                 # hồi quy bình phương tối thiểu
             w2 = max((S_phi2[j] - beta[j] @ S_xphi[j]) / N, 1e-6)        # phương sai phần dư quanh X*beta
             omega[j] = np.sqrt(max(w2, 0.95 * omega[j] ** 2) if phase1 else w2)
-        new_err = update_err(Sr2, Sf2, mask, err, error_model)
+        new_err = update_err(Sr2, Sf2, mask, err, error_model, S_rel2=S_rel2)
         err = np.maximum(new_err, np.sqrt(0.95) * err) if phase1 else new_err
         mean = np.column_stack([XM[j] @ beta[j] for j in range(P)])
 
