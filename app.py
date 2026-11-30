@@ -694,12 +694,18 @@ def vpc_figure(v, raw_points):
                 name=f"Ngoài CI p{q}"
             ))
 
-    if raw_points is not None:
-        fig.add_trace(go.Scatter(x=raw_points["TIME"], y=raw_points["DV"], mode="markers",
-                                 marker=dict(color="gray", size=4, opacity=0.35), name="Dữ liệu DV"))
     pi_str = "/".join(str(q) for q in q_list)
-    fig.update_layout(title=f"Visual Predictive Check (VPC {pi_str}%, CI 90% — Chuẩn Monolix)", xaxis_title="Time (h)",
-                      yaxis_title="DV (mg/L)", height=520, template="plotly_white")
+    x_max = max(t_vals) * 1.04 if t_vals else 100.0
+    fig.update_layout(
+        title=f"Visual Predictive Check (VPC {pi_str}%, CI 90% — Chuẩn Monolix)",
+        xaxis_title="Time (h)",
+        yaxis_title="DV (mg/L)",
+        xaxis=dict(range=[0, x_max]),
+        yaxis=dict(rangemode="tozero"),
+        height=640,
+        margin=dict(l=55, r=25, t=55, b=50),
+        template="plotly_white"
+    )
     return fig
 
 
@@ -2953,7 +2959,7 @@ output = {{Cc}}
                 st.session_state["vpc"] = (pk.run_vpc(res, n_rep=n_rep, pcorr=pcorr, pi=vpc_pi), pcorr)
             if "vpc" in st.session_state:
                 v, pc = st.session_state["vpc"]
-                st.plotly_chart(vpc_figure(v, None if pc else res["diag"]["table"]), width="stretch")
+                st.plotly_chart(vpc_figure(v, None), width="stretch")
 
             header("Mô phỏng Phác đồ Điều trị Lâm sàng & Đích TDM (Simulx Module)")
             
