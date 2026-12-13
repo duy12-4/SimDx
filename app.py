@@ -8,6 +8,7 @@ import os
 import json
 import base64
 import pickle
+import tempfile
 from datetime import datetime
 import numpy as np
 import pandas as pd
@@ -2136,7 +2137,7 @@ def reset_entire_session():
             os.remove(SESSION_CACHE_FILE)
         except Exception:
             pass
-    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "saem_history", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag"]:
+    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "saem_history", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag", "ext_val_data", "ext_val_data_name", "ext_val_res", "ext_val_history"]:
         st.session_state.pop(k, None)
     st.session_state["pending_nav_step"] = "1. Data"
 
@@ -2164,7 +2165,8 @@ def main():
         "4. Diagnostic Plots (GOF)",
         "5. Individual fits (EBE)",
         "6. Covariates & Simulx",
-        "7. Model Equations (Phương trình PopPK)"
+        "7. Model Equations (Phương trình PopPK)",
+        "8. External Validation (Thẩm định ngoại)"
     ]
 
     # ── THANH BÊN (SIDEBAR): CHỈ CHỨA LOGO, BRAND, VÀ ĐIỀU HƯỚNG QUY TRÌNH WORKFLOW ──
@@ -3034,6 +3036,513 @@ output = {{Cc}}
             st.warning("Vui lòng chạy SAEM ở bước 2 trước để hệ thống tính toán phương trình động.")
         else:
             render_poppk_equations_tab(res, clinical_data)
+
+    # ── MÀN HÌNH 8: EXTERNAL VALIDATION (THẨM ĐỊNH NGOẠI CHUẨN MONOLIX) ──
+    elif current_tab == "8. External Validation (Thẩm định ngoại)":
+        render_external_validation_tab(res, clinical_data)
+
+
+def _ext_pe_boxplot(ev):
+    """Biểu đồ Boxplot phân bố sai số dự đoán PE (%) giữa 3 tầng: PRED, BPRED và IPRED."""
+    fig = go.Figure()
+    series = [
+        ("A Priori (PRED)", ev["metrics_pred"]["pe"], "#d84315"),
+    ]
+    if ev["metrics_bpred"]["n"] > 0:
+        series.append(("Sequential Bayesian (BPRED)", ev["metrics_bpred"]["pe"], "#1565c0"))
+    series.append(("Full-profile EBE (IPRED)", ev["metrics_ipred"]["pe"], "#2e7d32"))
+
+    for label, vals, color in series:
+        if len(vals) > 0:
+            fig.add_trace(go.Box(
+                y=vals, name=label, marker_color=color,
+                boxmean=True, boxpoints="outliers",
+            ))
+
+    fig.add_hrect(y0=-20.0, y1=20.0, fillcolor="rgba(46, 125, 50, 0.12)", line_width=0,
+                  annotation_text="±20% (F20)", annotation_position="top right")
+    fig.add_hrect(y0=-30.0, y1=30.0, fillcolor="rgba(255, 167, 38, 0.08)", line_width=0)
+    fig.add_hline(y=0.0, line_dash="dash", line_color="#374151", line_width=1.2)
+    fig.add_hline(y=20.0, line_dash="dot", line_color="#2e7d32", line_width=1.0)
+    fig.add_hline(y=-20.0, line_dash="dot", line_color="#2e7d32", line_width=1.0)
+    fig.add_hline(y=30.0, line_dash="dot", line_color="#ef6c00", line_width=1.0)
+    fig.add_hline(y=-30.0, line_dash="dot", line_color="#ef6c00", line_width=1.0)
+
+    fig.update_layout(
+        title="Phân bố Sai số Dự đoán Tương đối PE (%) trên Tập Ngoại (Sheiner & Beal)",
+        yaxis_title="Prediction Error PE (%)",
+        height=400,
+        template="plotly_white",
+        showlegend=False,
+    )
+    return fig
+
+
+def _ext_npde_hist_figure(npde_vals):
+    """Histogram phân bố NPDE ngoại đè đường mật độ chuẩn tắc N(0, 1)."""
+    vals = np.asarray(npde_vals, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    fig = go.Figure()
+    if len(vals) > 0:
+        fig.add_trace(go.Histogram(
+            x=vals, histnorm="probability density", nbinsx=min(25, max(8, len(vals) // 8)),
+            name="External NPDE", marker_color="#1565c0", opacity=0.65,
+        ))
+        x_grid = np.linspace(min(-3.5, float(vals.min()) - 0.5), max(3.5, float(vals.max()) + 0.5), 200)
+        y_norm = norm.pdf(x_grid, 0.0, 1.0)
+        fig.add_trace(go.Scatter(
+            x=x_grid, y=y_norm, mode="lines",
+            line=dict(color="#c62828", width=2.5), name="Chuẩn tắc N(0, 1)",
+        ))
+    fig.update_layout(
+        title="Phân phối External NPDE so với Chuẩn tắc N(0, 1)",
+        xaxis_title="NPDE",
+        yaxis_title="Mật độ xác suất (Density)",
+        height=360,
+        template="plotly_white",
+    )
+    return fig
+
+
+def render_external_validation_tab(res, clinical_data=None):
+    """Tab 8: Thẩm định Ngoại (External Validation) chuẩn Monolix với tham số quần thể cố định."""
+    header("Thẩm định Ngoại Chuẩn Monolix (External Validation — Fixed Population Parameters)")
+    st.markdown(
+        """
+        <div class="convergence-box">
+        <b>Nguyên tắc toán học chuẩn Monolix (FIXED Method):</b> Toàn bộ tham số quần thể
+        (<code>θ</code>, <code>β</code>, <code>Ω</code>, <code>Σ</code>) và giá trị quy chiếu covariate
+        (<code>ref_medians</code>, <code>cat_info</code>) từ mô hình gốc được <b>khóa cố định hoàn toàn</b>
+        (không chạy lại SAEM, không rò rỉ dữ liệu từ tập ngoại). Hệ thống đánh giá mô hình trên tập dữ liệu độc lập
+        ở <b>3 tầng</b>: (1) <i>A Priori</i> (<code>PRED</code>), (2) <i>Sequential Bayesian Forecasting</i>
+        (<code>BPRED</code> — chỉ dùng mẫu quá khứ dự đoán mẫu tương lai) &amp; <code>IPRED</code> (MAP/EBE),
+        và (3) <i>Simulation-based Diagnostics</i> (External <code>-2LL</code>, <code>NPDE</code> giải tương quan Cholesky +
+        kiểm định Comets–Brendel, và External <code>VPC/pcVPC</code>).
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ── BƯỚC 1: CHỌN MÔ HÌNH CỐ ĐỊNH (FIXED INDEX MODEL) ──
+    header("Bước 1: Chọn Mô hình Gốc Cần Thẩm định (Locked / Fixed Model)")
+    saved_models = st.session_state.get("saved_models_res", {}) or {}
+    mode_options = []
+    if res is not None:
+        mode_options.append("Dùng mô hình vừa khớp ở Tab 2 (Current Fitted Model)")
+    if saved_models:
+        mode_options.append("Chọn từ danh sách mô hình đã lưu (Saved Models)")
+    mode_options.append("Nhập thủ công mô hình Y văn (Manual Fixed Parameters)")
+
+    model_src_mode = st.radio(
+        "Nguồn mô hình cố định:",
+        mode_options,
+        horizontal=True,
+        key="ext_model_src_mode",
+    )
+
+    fixed_spec = None
+    if model_src_mode.startswith("Dùng mô hình vừa khớp"):
+        fixed_spec = pk.build_fixed_model_spec(res, label=f"Current: {res['model_name']} ({res.get('error_model', 'combined')})")
+    elif model_src_mode.startswith("Chọn từ danh sách"):
+        sel_saved_key = st.selectbox("Chọn mô hình đã lưu:", list(saved_models.keys()), key="ext_sel_saved_model")
+        fixed_spec = pk.build_fixed_model_spec(saved_models[sel_saved_key], label=str(sel_saved_key))
+    else:
+        with st.expander("Cấu hình Tham số Cố định của Mô hình Y văn (Literature / Manual FIXED Model)", expanded=True):
+            c_m1, c_m2, c_m3 = st.columns([2, 1.2, 1.2])
+            man_model_name = c_m1.selectbox(
+                "Mô hình cấu trúc (Structural Model)",
+                list(pk.MODELS.keys()),
+                index=list(pk.MODELS.keys()).index("1-Compartment IV infusion (multi-dose)")
+                if "1-Compartment IV infusion (multi-dose)" in pk.MODELS else 0,
+                key="ext_man_model_name",
+            )
+            man_err_model = c_m2.selectbox(
+                "Mô hình sai số dư",
+                ["combined", "combined1", "proportional", "constant"],
+                index=0,
+                key="ext_man_err_model",
+            )
+            man_label = c_m3.text_input("Tên mô hình", value="Literature PopPK Model", key="ext_man_label")
+
+            p_names = pk.MODELS[man_model_name]["params"]
+            p_def = pk.MODELS[man_model_name].get("defaults", [])
+            st.caption("Thông số quần thể (θ) và Biến thiên liên cá thể (ω — độ lệch chuẩn log-normal):")
+            th_cols = st.columns(len(p_names))
+            om_cols = st.columns(len(p_names))
+            man_theta, man_omega = {}, {}
+            for idx_p, p in enumerate(p_names):
+                if isinstance(p_def, dict):
+                    def_v = float(p_def.get(p, 3.0 if "CL" in p else 20.0))
+                elif isinstance(p_def, (list, tuple)) and idx_p < len(p_def):
+                    def_v = float(p_def[idx_p])
+                else:
+                    def_v = 3.0 if "CL" in p else 20.0
+                man_theta[p] = th_cols[idx_p].number_input(
+                    f"θ_{p}", min_value=1e-4, value=def_v, step=max(def_v * 0.1, 0.1),
+                    format="%.4f", key=f"ext_man_th_{man_model_name}_{p}",
+                )
+                man_omega[p] = om_cols[idx_p].number_input(
+                    f"ω_{p}", min_value=1e-4, max_value=3.0, value=0.30, step=0.05,
+                    format="%.4f", key=f"ext_man_om_{man_model_name}_{p}",
+                )
+
+            c_e1, c_e2, c_e3 = st.columns(3)
+            man_a = c_e1.number_input("Sai số cộng a (mg/L)", min_value=0.0, value=0.5, step=0.1, format="%.4f", key="ext_man_a")
+            man_b = c_e2.number_input("Sai số tỷ lệ b", min_value=0.0, value=0.15, step=0.02, format="%.4f", key="ext_man_b")
+            man_tinf = c_e3.number_input("Thời gian truyền mặc định tinf (h)", min_value=0.01, value=1.0, step=0.25, key="ext_man_tinf")
+
+            st.caption("Tùy chọn Covariate (để trống nếu là Base Model):")
+            c_cv1, c_cv2, c_cv3, c_cv4 = st.columns(4)
+            use_clcr = c_cv1.checkbox("CLCr_CG lên CL", value=False, key="ext_man_use_clcr")
+            beta_clcr = c_cv2.number_input("β(CL, CLCr_CG)", value=0.75, step=0.05, format="%.3f", key="ext_man_beta_clcr")
+            ref_clcr = c_cv3.number_input("Ref CLCr_CG (mL/min)", min_value=1.0, value=80.0, step=5.0, key="ext_man_ref_clcr")
+            man_cov_mode = c_cv4.selectbox("Chế độ CLCr_CG", ["time-varying", "baseline"], key="ext_man_cov_mode")
+
+            c_cv5, c_cv6, c_cv7 = st.columns(3)
+            use_tbw = c_cv5.checkbox("TBW lên V", value=False, key="ext_man_use_tbw")
+            beta_tbw = c_cv6.number_input("β(V, TBW)", value=1.0, step=0.05, format="%.3f", key="ext_man_beta_tbw")
+            ref_tbw = c_cv7.number_input("Ref TBW (kg)", min_value=1.0, value=60.0, step=5.0, key="ext_man_ref_tbw")
+
+            man_cov_model = {p: [] for p in p_names}
+            man_beta_cov = {}
+            man_ref_meds = {}
+            man_cov_types = {}
+            if use_clcr and "CL" in p_names:
+                man_cov_model["CL"].append("CLCr_CG")
+                man_beta_cov[("CL", "CLCr_CG")] = beta_clcr
+                man_ref_meds["CLCr_CG"] = ref_clcr
+                man_cov_types["CLCr_CG"] = "continuous"
+            v_param = "V" if "V" in p_names else ("V1" if "V1" in p_names else None)
+            if use_tbw and v_param is not None:
+                man_cov_model[v_param].append("TBW")
+                man_beta_cov[(v_param, "TBW")] = beta_tbw
+                man_ref_meds["TBW"] = ref_tbw
+                man_cov_types["TBW"] = "continuous"
+
+            fixed_spec = pk.build_manual_model_spec(
+                model_name=man_model_name,
+                theta=man_theta,
+                omega=man_omega,
+                err=(man_a, man_b),
+                error_model=man_err_model,
+                cov_model=man_cov_model,
+                beta_cov=man_beta_cov,
+                ref_medians=man_ref_meds,
+                cov_types=man_cov_types,
+                cov_mode=man_cov_mode,
+                tinf=man_tinf,
+                label=man_label,
+            )
+
+    if fixed_spec is not None:
+        with st.expander("Xem bảng Tham số Quần thể đang bị Khóa Cố định (FIXED Parameters Summary)", expanded=False):
+            spec_rows = []
+            for j, p in enumerate(fixed_spec["names"]):
+                b_vec = fixed_spec["beta"][j]
+                spec_rows.append({"Tham số": f"θ_{p} (Typical)", "Giá trị cố định": f"{float(np.exp(b_vec[0])):.4f}", "Loại": "Fixed Effect (FIXED)"})
+                for k, cname in enumerate(fixed_spec["cov_model"].get(p, [])):
+                    ref_txt = f" (ref = {fixed_spec['ref_medians'][cname]:.2f})" if cname in fixed_spec["ref_medians"] else ""
+                    spec_rows.append({"Tham số": f"β_{p}_{cname}{ref_txt}", "Giá trị cố định": f"{float(b_vec[1 + k]):.4f}", "Loại": "Covariate Effect (FIXED)"})
+                spec_rows.append({"Tham số": f"ω_{p}", "Giá trị cố định": f"{float(fixed_spec['omega'][j]):.4f}", "Loại": "IIV SD (FIXED)"})
+            spec_rows.append({"Tham số": f"Error ({fixed_spec['error_model']}): a / b", "Giá trị cố định": f"{fixed_spec['err'][0]:.4f} / {fixed_spec['err'][1]:.4f}", "Loại": "Residual Error (FIXED)"})
+            st.dataframe(pd.DataFrame(spec_rows), hide_index=True, width="stretch")
+
+    # ── BƯỚC 2: NẠP TẬP DỮ LIỆU NGOẠI (EXTERNAL VALIDATION COHORT) ──
+    header("Bước 2: Chọn Tập Dữ liệu Ngoại (External Validation Cohort)")
+    data_src_mode = st.radio(
+        "Nguồn tập dữ liệu ngoại:",
+        [
+            "Tải file tập dữ liệu ngoại độc lập (.xlsx / .csv)",
+            "Trích tập Hold-out từ dữ liệu đang nạp (chia theo ID bệnh nhân)",
+        ],
+        horizontal=True,
+        key="ext_data_src_mode",
+    )
+
+    ext_data_loaded = st.session_state.get("ext_val_data", None)
+    if data_src_mode.startswith("Tải file"):
+        c_u1, c_u2 = st.columns([3, 1])
+        up_ext = c_u1.file_uploader(
+            "Tải lên file tập dữ liệu ngoại (định dạng chuẩn ID, Time, Amount, DV, Covariates)",
+            type=["xlsx", "xls", "csv"],
+            key="ext_file_uploader",
+        )
+        ext_tinf = c_u2.number_input(
+            "tinf mặc định tập ngoại (h)",
+            min_value=0.01,
+            value=float(fixed_spec["tinf"]) if fixed_spec else 1.0,
+            step=0.25,
+            key="ext_upload_tinf",
+        )
+        if up_ext is not None:
+            suffix = os.path.splitext(up_ext.name)[1].lower()
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(up_ext.getvalue())
+                    tmp_path = tmp.name
+                ext_data_loaded = data_io.load_dataset(
+                    tmp_path, tinf=ext_tinf, enforce_g4=False, flag_default_outliers=False
+                )
+                st.session_state["ext_val_data"] = ext_data_loaded
+                st.session_state["ext_val_data_name"] = up_ext.name
+            except Exception as e:
+                st.error(f"Lỗi khi đọc tập dữ liệu ngoại: {e}")
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+    else:
+        if clinical_data is None:
+            st.warning("Chưa có dữ liệu lâm sàng nào được nạp ở Tab 1.")
+        else:
+            st.info(
+                "Lưu ý phương pháp luận: Nếu dùng tập con từ cùng dataset đã khớp mô hình ở Tab 2, "
+                "kết quả mang tính kiểm tra thử nghiệm nhanh (internal hold-out). Để thẩm định ngoại khách quan 100%, "
+                "hãy nạp một tập dữ liệu độc lập ở tùy chọn tải file hoặc dùng mô hình y văn cố định."
+            )
+            c_h1, c_h2, c_h3 = st.columns(3)
+            holdout_pct = c_h1.slider("Tỷ lệ bệnh nhân tập ngoại (%)", 10, 50, 25, 5, key="ext_holdout_pct")
+            holdout_method = c_h2.selectbox("Cách chọn bệnh nhân", ["Lấy nhóm ID cuối (Temporal/Sequential)", "Chọn ngẫu nhiên theo seed"], key="ext_holdout_method")
+            holdout_seed = c_h3.number_input("Random seed", min_value=1, value=42, step=1, key="ext_holdout_seed")
+            if st.button("Tạo tập dữ liệu ngoại Hold-out", key="btn_make_holdout"):
+                all_ids = np.asarray(clinical_data["ids"])
+                n_ext = max(2, int(round(len(all_ids) * holdout_pct / 100.0)))
+                if holdout_method.startswith("Lấy nhóm"):
+                    chosen_ids = all_ids[-n_ext:]
+                else:
+                    rng_h = np.random.default_rng(int(holdout_seed))
+                    chosen_ids = np.sort(rng_h.choice(all_ids, size=n_ext, replace=False))
+                ext_data_loaded = data_io.subset_dataset_by_ids(clinical_data, chosen_ids)
+                st.session_state["ext_val_data"] = ext_data_loaded
+                st.session_state["ext_val_data_name"] = f"Hold-out ({n_ext}/{len(all_ids)} BN)"
+
+    if ext_data_loaded is not None:
+        n_ge2 = int(np.sum(ext_data_loaded["mask"].sum(axis=1) >= 2))
+        c_s1, c_s2, c_s3, c_s4 = st.columns(4)
+        c_s1.metric("Tập dữ liệu ngoại", st.session_state.get("ext_val_data_name", "External Cohort"))
+        c_s2.metric("Số bệnh nhân ngoại (N)", f"{ext_data_loaded['N']}")
+        c_s3.metric("Tổng số mẫu nồng độ (nobs)", f"{ext_data_loaded['nobs']}")
+        c_s4.metric("BN đủ điều kiện Sequential TDM (≥2 mẫu)", f"{n_ge2} / {ext_data_loaded['N']}")
+
+    # ── BƯỚC 3: CẤU HÌNH & CHẠY THẨM ĐỊNH NGOẠI ──
+    header("Bước 3: Chạy Thẩm định Ngoại (Run External Validation)")
+    with st.expander("Cấu hình thuật toán Mô phỏng & Bayesian (Monolix Settings)", expanded=False):
+        c_o1, c_o2, c_o3, c_o4 = st.columns(4)
+        ext_k_npde = c_o1.select_slider("Số mô phỏng NPDE (K)", options=[200, 500, 1000, 2000], value=1000, key="ext_k_npde")
+        ext_n_vpc = c_o2.select_slider("Số mô phỏng VPC (n_rep)", options=[100, 200, 300, 500, 1000], value=300, key="ext_n_vpc")
+        ext_n_is = c_o3.select_slider("Mẫu Importance Sampling (-2LL)", options=[500, 1000, 1500, 3000], value=1000, key="ext_n_is")
+        ext_seq_mode = c_o4.selectbox(
+            "Chế độ Sequential Bayesian",
+            ["sequential", "first_sample"],
+            format_func=lambda x: "Tuần tự (1..k → k+1)" if x == "sequential" else "Mẫu đầu tiên (1 → tương lai)",
+            key="ext_seq_mode",
+        )
+        c_o5, c_o6, c_o7 = st.columns(3)
+        ext_vpc_pi_lbl = c_o5.selectbox("Phân vị VPC", ["10 / 50 / 90% (Chuẩn Monolix)", "5 / 50 / 95%"], key="ext_vpc_pi")
+        ext_vpc_pcorr = c_o6.checkbox("Prediction-corrected VPC (pcVPC)", value=False, key="ext_vpc_pcorr")
+        ext_run_mcmc = c_o7.checkbox("Chạy MCMC Conditional Distribution", value=True, key="ext_run_mcmc")
+
+    ext_vpc_pi = (10, 50, 90) if "10" in ext_vpc_pi_lbl else (5, 50, 95)
+
+    can_run = (fixed_spec is not None) and (ext_data_loaded is not None)
+    if st.button(
+        "Chạy Thẩm định Ngoại (Run External Validation — Fixed Parameters)",
+        type="primary",
+        disabled=not can_run,
+        use_container_width=True,
+        key="btn_run_ext_val",
+    ):
+        with st.spinner("Đang chạy MAP/EBE, MCMC Conditional Distribution, Sequential Bayesian, NPDE (Cholesky) và External VPC..."):
+            try:
+                ev_out = pk.run_external_validation(
+                    ext_data_loaded,
+                    fixed_spec,
+                    K_npde=int(ext_k_npde),
+                    n_vpc=int(ext_n_vpc),
+                    n_is=int(ext_n_is),
+                    run_mcmc=bool(ext_run_mcmc),
+                    run_seq_bayes=True,
+                    seq_mode=ext_seq_mode,
+                    vpc_pi=ext_vpc_pi,
+                    vpc_pcorr=bool(ext_vpc_pcorr),
+                    seed=42,
+                )
+                st.session_state["ext_val_res"] = ev_out
+                hist = list(st.session_state.get("ext_val_history", []))
+                # Update or append comparison summary
+                entry = {
+                    "Mô hình": fixed_spec["label"],
+                    "Tập ngoại": st.session_state.get("ext_val_data_name", "External"),
+                    "N / nobs": f"{ext_data_loaded['N']} / {ext_data_loaded['nobs']}",
+                    "External -2LL": round(ev_out["ic_ext"]["m2ll"], 2),
+                    "MDPE PRED (%)": round(ev_out["metrics_pred"]["mdpe"], 2),
+                    "MDAPE PRED (%)": round(ev_out["metrics_pred"]["mdape"], 2),
+                    "F20 PRED (%)": round(ev_out["metrics_pred"]["f20"], 1),
+                    "F30 PRED (%)": round(ev_out["metrics_pred"]["f30"], 1),
+                    "MDAPE BPRED (%)": round(ev_out["metrics_bpred"]["mdape"], 2) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
+                    "F20 BPRED (%)": round(ev_out["metrics_bpred"]["f20"], 1) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
+                    "NPDE p_global": round(ev_out["npde_tests"]["p_global"], 4) if np.isfinite(ev_out["npde_tests"]["p_global"]) else np.nan,
+                    "VPC Bin Đạt (%)": round(ev_out["vpc_summary"]["pct_bins_in_ci"], 1) if np.isfinite(ev_out["vpc_summary"]["pct_bins_in_ci"]) else np.nan,
+                }
+                hist = [h for h in hist if not (h["Mô hình"] == entry["Mô hình"] and h["Tập ngoại"] == entry["Tập ngoại"])]
+                hist.append(entry)
+                st.session_state["ext_val_history"] = hist
+                st.success("Hoàn tất Thẩm định Ngoại chuẩn Monolix!")
+            except Exception as e:
+                st.error(f"Lỗi trong quá trình Thẩm định Ngoại: {e}")
+
+    # ── BƯỚC 4: HIỂN THỊ KẾT QUẢ THẨM ĐỊNH NGOẠI ──
+    ev = st.session_state.get("ext_val_res", None)
+    if ev is None:
+        return
+
+    if ev.get("warnings"):
+        for w in ev["warnings"]:
+            st.warning(w)
+
+    st.markdown("---")
+    c_k1, c_k2, c_k3, c_k4, c_k5 = st.columns(5)
+    c_k1.metric("External -2LL (IS)", f"{ev['ic_ext']['m2ll']:.2f}", f"± {ev['ic_ext']['mc_se']:.2f} MC SE")
+    c_k2.metric("MDPE A Priori", f"{ev['metrics_pred']['mdpe']:+.2f}%", "Đạt (≤±20%)" if abs(ev["metrics_pred"]["mdpe"]) <= 20 else "Vượt ngưỡng")
+    c_k3.metric("MDAPE A Priori", f"{ev['metrics_pred']['mdape']:.2f}%", "Đạt (≤30%)" if ev["metrics_pred"]["mdape"] <= 30 else "Vượt ngưỡng")
+    c_k4.metric("NPDE Global p", f"{ev['npde_tests']['p_global']:.4f}" if np.isfinite(ev["npde_tests"]["p_global"]) else "N/A",
+                "Đạt N(0,1)" if ev["npde_tests"]["pass_global"] else "Lệch N(0,1)")
+    c_k5.metric("MAP max |∇L|", f"{ev['max_grad_norm']:.2e}",
+                f"MCMC acc: {ev['mcmc_accept_rate']*100:.0f}%" if np.isfinite(ev["mcmc_accept_rate"]) else "Laplace only")
+
+    t_m1, t_m2, t_m3, t_m4, t_m5 = st.tabs([
+        "1. Prediction Metrics (3 Tầng)",
+        "2. External GOF & NPDE",
+        "3. External VPC / pcVPC",
+        "4. Individual External Fits & Export",
+        "5. So sánh Mô hình trên Tập Ngoại",
+    ])
+
+    with t_m1:
+        st.markdown("#### Bảng Tổng hợp Hiệu năng Dự đoán 3 Tầng (Sheiner & Beal 1981)")
+        def _fmt_row(tier_name, m):
+            if m["n"] == 0:
+                return {"Tầng Đánh giá": tier_name, "n": 0, "MDPE (95% CI) %": "—", "MDAPE (95% CI) %": "—",
+                        "MPE (%)": "—", "RMSE (mg/L)": "—", "rRMSE (%)": "—", "F20 (%)": "—", "F30 (%)": "—", "Ngưỡng Lâm sàng": "—"}
+            return {
+                "Tầng Đánh giá": tier_name,
+                "n": m["n"],
+                "MDPE (95% CI) %": f"{m['mdpe']:+.2f} ({m['mdpe_ci'][0]:+.2f}, {m['mdpe_ci'][1]:+.2f})",
+                "MDAPE (95% CI) %": f"{m['mdape']:.2f} ({m['mdape_ci'][0]:.2f}, {m['mdape_ci'][1]:.2f})",
+                "MPE (%)": f"{m['mpe']:+.2f}",
+                "RMSE (mg/L)": f"{m['rmse']:.3f}",
+                "rRMSE (%)": f"{m['rrmse']:.1f}",
+                "F20 (%)": f"{m['f20']:.1f}",
+                "F30 (%)": f"{m['f30']:.1f}",
+                "Ngưỡng Lâm sàng": "Đạt ✓" if m["clinical_pass"] else "Chưa đạt",
+            }
+        tier_rows = [
+            _fmt_row("Tầng 1 — A Priori (PRED, η=0)", ev["metrics_pred"]),
+            _fmt_row("Tầng 2a — Sequential Bayesian (BPRED, Out-of-Sample)", ev["metrics_bpred"]),
+            _fmt_row("Tầng 2b — Full-profile EBE (IPRED, All Samples)", ev["metrics_ipred"]),
+        ]
+        st.dataframe(pd.DataFrame(tier_rows), hide_index=True, width="stretch")
+        st.caption(
+            "Ngưỡng tham chiếu lâm sàng PopPK: |MDPE| ≤ 20% (độ chệch), MDAPE ≤ 30% (độ không chính xác), "
+            "F20 ≥ 35%, F30 ≥ 50%. Chú ý: BPRED là dự đoán Bayesian ngoài mẫu thực thụ (chỉ dùng mẫu quá khứ dự đoán mẫu tương lai)."
+        )
+        st.plotly_chart(_ext_pe_boxplot(ev), width="stretch")
+
+    with t_m2:
+        st.markdown("#### Biểu đồ Goodness-of-Fit (GOF) trên Tập Ngoại")
+        st.plotly_chart(gof_figure(ev["diag"]), width="stretch")
+
+        st.markdown("#### Kiểm định Thống kê NPDE Chuẩn Comets–Brendel (2006/2008)")
+        nt = ev["npde_tests"]
+        c_n1, c_n2 = st.columns([1.2, 1.3])
+        with c_n1:
+            npde_tbl = pd.DataFrame([
+                {"Kiểm định (Test)": "Mean = 0 (Wilcoxon signed-rank)", "Giá trị thống kê": f"W = {nt['stat_wilcoxon']:.2f} (mean = {nt['mean']:+.3f} ± {nt['se_mean']:.3f})", "p-value": f"{nt['p_mean']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_mean"] >= 0.05 else "Bác bỏ ✗"},
+                {"Kiểm định (Test)": "Variance = 1 (Fisher χ² test)", "Giá trị thống kê": f"χ² = {nt['stat_fisher']:.2f} (var = {nt['variance']:.3f}, sd = {nt['sd']:.3f})", "p-value": f"{nt['p_var']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_var"] >= 0.05 else "Bác bỏ ✗"},
+                {"Kiểm định (Test)": f"Normality ({nt['normality_test']})", "Giá trị thống kê": f"Stat = {nt['stat_normality']:.4f} (skew={nt['skewness']:+.2f}, kurt={nt['kurtosis']:+.2f})", "p-value": f"{nt['p_dist']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_dist"] >= 0.05 else "Bác bỏ ✗"},
+                {"Kiểm định (Test)": "Global Adjusted p-value (Bonferroni ×3)", "Giá trị thống kê": f"n = {nt['n']} quan sát ngoại", "p-value": f"{nt['p_global']:.4f}", "Kết luận (α=0.05)": "Đạt N(0,1) ✓" if nt["pass_global"] else "Lệch N(0,1) ✗"},
+            ])
+            st.dataframe(npde_tbl, hide_index=True, width="stretch")
+        with c_n2:
+            st.plotly_chart(_ext_npde_hist_figure(ev["diag"]["table"]["NPDE"].values), width="stretch")
+
+        st.plotly_chart(residuals_qq_figure(ev["diag"]), width="stretch")
+
+    with t_m3:
+        st.markdown("#### External Visual Predictive Check (VPC / pcVPC)")
+        vs = ev["vpc_summary"]
+        c_v1, c_v2, c_v3 = st.columns(3)
+        c_v1.metric("Số bin thời gian", f"{vs['n_bins']}")
+        c_v2.metric("Tỷ lệ phân vị nằm trong CI 90%", f"{vs['pct_bins_in_ci']:.1f}%" if np.isfinite(vs["pct_bins_in_ci"]) else "N/A")
+        c_v3.metric(
+            "Quan sát ngoài khoảng dự đoán (PI)",
+            f"{vs['pct_obs_outside_pi']:.1f}%" if np.isfinite(vs["pct_obs_outside_pi"]) else "N/A",
+            f"Lý tưởng ≈ {vs['target_outside_pct']:.0f}%",
+        )
+        st.plotly_chart(vpc_figure(ev["vpc"], None), width="stretch")
+
+    with t_m4:
+        st.markdown("#### Đường cong Khớp Cá thể Ngoại (External Individual Fits)")
+        ext_r = ev["ext_res"]
+        d_ext = ext_r["data"]
+        sel_ext_id = st.selectbox("Chọn bệnh nhân ngoại (ID)", d_ext["ids"], key="ext_ind_fit_id")
+        idx_s = int(np.where(d_ext["ids"] == sel_ext_id)[0][0])
+        mk_s = d_ext["mask"][idx_s]
+        t_max_s = float(d_ext["t"][idx_s, mk_s].max()) * 1.1 if mk_s.any() else 48.0
+        t_fine = np.linspace(0.0, max(t_max_s, 24.0), 250)
+
+        phi_ind = ext_r["phi_hat"][idx_s:idx_s + 1]
+        phi_pop = pk.pop_mean_phi(ext_r)[idx_s:idx_s + 1]
+        sub_d = [d_ext["sub_doses"][sel_ext_id]] if "sub_doses" in d_ext else None
+        sub_c = [d_ext["sub_cov_events"][sel_ext_id]] if "sub_cov_events" in d_ext else None
+
+        c_ind = pk.predict(ext_r["model_name"], t_fine[None, :], d_ext["dose"][idx_s:idx_s + 1],
+                           phi_ind, data=d_ext, sub_doses=sub_d, sub_cov=sub_c,
+                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], subject_ids=[sel_ext_id])[0]
+        c_pop = pk.predict(ext_r["model_name"], t_fine[None, :], d_ext["dose"][idx_s:idx_s + 1],
+                           phi_pop, data=d_ext, sub_doses=sub_d, sub_cov=sub_c,
+                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], subject_ids=[sel_ext_id])[0]
+
+        fig_ef = go.Figure()
+        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_pop, mode="lines", line=dict(color="#d84315", dash="dash", width=1.8), name="PRED (A Priori)"))
+        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_ind, mode="lines", line=dict(color="#1565c0", width=2.5), name="IPRED (MAP/EBE)"))
+        fig_ef.add_trace(go.Scatter(x=d_ext["t"][idx_s, mk_s], y=d_ext["y"][idx_s, mk_s], mode="markers",
+                                    marker=dict(size=9, color="#2e7d32"), name="DV (Quan sát ngoại)"))
+        if len(ev["seq_table"]) > 0:
+            sq_sub = ev["seq_table"][ev["seq_table"]["ID"] == sel_ext_id]
+            if len(sq_sub) > 0:
+                fig_ef.add_trace(go.Scatter(x=sq_sub["TIME"], y=sq_sub["BPRED"], mode="markers",
+                                            marker=dict(size=9, color="#7b1fa2", symbol="diamond"), name="BPRED (Sequential Bayesian)"))
+        fig_ef.update_layout(
+            title=f"External Individual Fit — Bệnh nhân ID {sel_ext_id}",
+            xaxis_title="Thời gian (giờ)", yaxis_title="Nồng độ (mg/L)",
+            height=420, template="plotly_white",
+        )
+        st.plotly_chart(fig_ef, width="stretch")
+
+        st.markdown("#### Bảng Thông số Cá thể Ngoại (External EBE) & Tải xuống CSV")
+        st.dataframe(ev["ebe_table"], hide_index=True, width="stretch")
+        c_dl1, c_dl2, c_dl3 = st.columns(3)
+        c_dl1.download_button("Tải External Diagnostics (CSV)", ev["diag"]["table"].to_csv(index=False), "external_diagnostics.csv", "text/csv", key="dl_ext_diag")
+        c_dl2.download_button("Tải External EBE (CSV)", ev["ebe_table"].to_csv(index=False), "external_ebe.csv", "text/csv", key="dl_ext_ebe")
+        if len(ev["seq_table"]) > 0:
+            c_dl3.download_button("Tải Sequential Bayesian (CSV)", ev["seq_table"].to_csv(index=False), "external_sequential_bayes.csv", "text/csv", key="dl_ext_seq")
+
+    with t_m5:
+        st.markdown("#### So sánh Đối đầu các Mô hình trên Tập Ngoại (External Model Comparison)")
+        hist = st.session_state.get("ext_val_history", [])
+        if hist:
+            df_cmp = pd.DataFrame(hist).sort_values("External -2LL", ascending=True)
+            st.dataframe(df_cmp, hide_index=True, width="stretch")
+            st.caption("Mô hình có **External -2LL thấp hơn**, **|MDPE| & MDAPE nhỏ hơn**, **F20/F30 cao hơn** và **NPDE p_global ≥ 0.05** thể hiện khả năng tổng quát hóa tốt hơn trên tập dữ liệu độc lập.")
+            if st.button("Xóa bảng so sánh lịch sử", key="btn_clear_ext_hist"):
+                st.session_state["ext_val_history"] = []
+                st.rerun()
+        else:
+            st.info("Chạy thẩm định ngoại cho nhiều mô hình khác nhau (ví dụ Base vs Covariate hoặc Mô hình Y văn) để so sánh trực tiếp tại đây.")
 
 
 if __name__ == "__main__":

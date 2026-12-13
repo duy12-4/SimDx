@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 from scipy.special import logsumexp
-from scipy.stats import norm, t as student_t, chi2, linregress, f_oneway, shapiro
+from scipy.stats import norm, t as student_t, chi2, linregress, f_oneway, shapiro, wilcoxon, skew, kurtosis, kstest
 
 LOG2PI = np.log(2 * np.pi)
 COVARIATES = ["WT", "AGE", "SEX"]
@@ -1952,4 +1952,792 @@ def generate_model_proposal(res):
         "cov_steps_table": cov_steps_df,
         "corr_table": corr_df,
         "reasons": reasons,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# THẨM ĐỊNH NGOẠI CHUẨN MONOLIX (EXTERNAL VALIDATION — FIXED PARAMETERS)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def build_fixed_model_spec(res, label=None):
+    """
+    Đóng gói đặc tả mô hình đã khóa tham số (FIXED) từ kết quả SAEM `res`.
+    Bảo toàn tuyệt đối: theta/beta, omega, err, error_model, cov_model,
+    ref_medians, cat_info, cov_types, cov_mode để đảm bảo ZERO DATA LEAKAGE
+    khi đánh giá trên tập dữ liệu ngoại độc lập.
+    """
+    d = res.get("data", {})
+    names = list(res["names"])
+    cov_model = {p: list(res.get("cov_model", {}).get(p, [])) for p in names}
+    beta = [np.asarray(b, dtype=float).copy() for b in res["beta"]]
+    omega = np.asarray(res["omega"], dtype=float).copy()
+    err = np.asarray(res["err"], dtype=float).copy()
+    ref_medians = {k: float(v) for k, v in d.get("ref_medians", {}).items()}
+    cat_info = {
+        k: {
+            "ref": v.get("ref"),
+            "levels": list(v.get("levels", [])),
+            "dummies": [tuple(x) for x in v.get("dummies", [])],
+        }
+        for k, v in d.get("cat_info", {}).items()
+    }
+    cov_types = dict(d.get("cov_types", {}))
+    cov_mode = d.get("cov_mode", "time-varying")
+    tinf = float(d.get("tinf", 1.0))
+
+    train_summary = {
+        "N": int(d.get("N", 0)),
+        "nobs": int(d.get("nobs", 0)),
+        "m2ll_train": float(res["ic"]["m2ll"]) if "ic" in res and "m2ll" in res["ic"] else np.nan,
+    }
+
+    return {
+        "label": label or f"{res['model_name']} ({res.get('error_model', 'combined')})",
+        "model_name": res["model_name"],
+        "names": names,
+        "beta": beta,
+        "omega": omega,
+        "err": err,
+        "error_model": res.get("error_model", "combined"),
+        "cov_model": cov_model,
+        "ref_medians": ref_medians,
+        "cat_info": cat_info,
+        "cov_types": cov_types,
+        "cov_mode": cov_mode,
+        "tinf": tinf,
+        "train_summary": train_summary,
+    }
+
+
+def build_manual_model_spec(model_name, theta, omega, err, error_model="combined",
+                            cov_model=None, beta_cov=None, ref_medians=None,
+                            cat_info=None, cov_types=None, cov_mode="time-varying",
+                            tinf=1.0, label="Manual / Literature Model"):
+    """
+    Tạo đặc tả mô hình cố định (FIXED) từ tham số nhập tay / y văn để thẩm định ngoại
+    trực tiếp trên dữ liệu lâm sàng (tương đương chế độ FIXED của Monolix).
+
+    Parameters
+    ----------
+    theta : dict {param: typical_value (>0)}
+    omega : dict {param: sd_eta (>=0)}
+    err : tuple/list (a, b)
+    cov_model : dict {param: [cov_name, ...]}
+    beta_cov : dict {(param, cov_name): float} hoặc {param: [float, ...]}
+    ref_medians : dict {cov_name: float (>0)}
+    """
+    if model_name not in MODELS:
+        raise ValueError(f"Unknown model_name '{model_name}'. Available: {list(MODELS.keys())}")
+    names = list(MODELS[model_name]["params"])
+    cov_model = {p: list((cov_model or {}).get(p, [])) for p in names}
+    beta_cov = beta_cov or {}
+
+    beta = []
+    for p in names:
+        th_val = float(theta[p])
+        if th_val <= 0:
+            raise ValueError(f"Typical parameter theta[{p}] must be > 0, got {th_val}")
+        b_list = [float(np.log(th_val))]
+        p_covs = cov_model[p]
+        if p in beta_cov and isinstance(beta_cov[p], (list, tuple, np.ndarray)):
+            if len(beta_cov[p]) != len(p_covs):
+                raise ValueError(f"beta_cov[{p}] length mismatch with cov_model[{p}]")
+            b_list.extend(float(v) for v in beta_cov[p])
+        else:
+            for c in p_covs:
+                b_list.append(float(beta_cov.get((p, c), 0.0)))
+        beta.append(np.asarray(b_list, dtype=float))
+
+    om_arr = np.asarray([max(float(omega.get(p, 0.3)), 1e-6) for p in names], dtype=float)
+    err_arr = np.asarray([float(err[0]), float(err[1])], dtype=float)
+
+    ref_meds = {k: float(v) for k, v in (ref_medians or {}).items()}
+    c_types = dict(cov_types or {})
+    c_info = dict(cat_info or {})
+    for p, clist in cov_model.items():
+        for c in clist:
+            if c not in c_types:
+                c_types[c] = "continuous" if c in ref_meds else "categorical"
+            if c_types[c] == "categorical" and c not in c_info:
+                c_info[c] = {"ref": "0", "levels": ["0", "1"], "dummies": []}
+
+    return {
+        "label": label,
+        "model_name": model_name,
+        "names": names,
+        "beta": beta,
+        "omega": om_arr,
+        "err": err_arr,
+        "error_model": error_model,
+        "cov_model": cov_model,
+        "ref_medians": ref_meds,
+        "cat_info": c_info,
+        "cov_types": c_types,
+        "cov_mode": cov_mode,
+        "tinf": float(tinf),
+        "train_summary": {"N": 0, "nobs": 0, "m2ll_train": np.nan},
+    }
+
+
+def prepare_external_data(ext_source, fixed_spec):
+    """
+    Chuẩn bị tập dữ liệu ngoại bằng cách áp dụng ĐÚNG ref_medians, cat_info,
+    cov_types và cov_mode của mô hình gốc (ZERO DATA LEAKAGE).
+
+    Trả về: (ext_data, ext_X, warnings_list)
+    """
+    warnings_list = []
+    names = fixed_spec["names"]
+    cov_model = fixed_spec["cov_model"]
+    req_covs = sorted({c for clist in cov_model.values() for c in clist})
+    ref_medians = dict(fixed_spec.get("ref_medians", {}))
+    cat_info = fixed_spec.get("cat_info", {})
+    cov_types = dict(fixed_spec.get("cov_types", {}))
+    cov_mode = fixed_spec.get("cov_mode", "time-varying")
+
+    # Case 1: Clinical dataset dict from data_io.load_dataset / subset_dataset_by_ids
+    if isinstance(ext_source, dict) and "sub_doses" in ext_source:
+        d = dict(ext_source)
+        bdf = d["baseline_cov"]
+        cov_dict = {}
+
+        # Build reverse map from dummy name -> (parent_col, level_str)
+        dummy_to_parent = {}
+        for parent_c, cinfo in cat_info.items():
+            for d_name, lvl in cinfo.get("dummies", []):
+                dummy_to_parent[d_name] = (parent_c, str(lvl))
+
+        # Populate all covariates known to the training model (and required ones)
+        all_cov_keys = list(dict.fromkeys(list(cov_types.keys()) + req_covs))
+        for c in all_cov_keys:
+            if c in dummy_to_parent:
+                parent_c, target_lvl = dummy_to_parent[c]
+                col_key = parent_c if parent_c in bdf.columns else (
+                    f"{parent_c}_base" if f"{parent_c}_base" in bdf.columns else None
+                )
+                if col_key is None:
+                    if c in req_covs:
+                        raise ValueError(
+                            f"Tập dữ liệu ngoại thiếu cột covariate bắt buộc '{parent_c}' (cần cho '{c}')."
+                        )
+                    continue
+                raw_s = bdf[col_key].fillna("NA").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+                known_lvls = set(str(x) for x in cat_info.get(parent_c, {}).get("levels", []))
+                unseen = sorted(set(raw_s.unique()) - known_lvls)
+                if unseen:
+                    warnings_list.append(
+                        f"Covariate '{parent_c}' có nhãn mới chưa gặp ở tập train: {unseen} (xử lý như nhóm tham chiếu)."
+                    )
+                cov_dict[c] = (raw_s == target_lvl).values.astype(float)
+                continue
+
+            ctype = cov_types.get(c, "continuous" if c in ref_medians else "categorical")
+            if ctype == "ignore" and c not in req_covs:
+                continue
+
+            col_key = c if c in bdf.columns else (f"{c}_base" if f"{c}_base" in bdf.columns else None)
+            if col_key is None:
+                if c in req_covs:
+                    raise ValueError(
+                        f"Tập dữ liệu ngoại thiếu cột covariate bắt buộc '{c}' mà mô hình đang sử dụng."
+                    )
+                continue
+
+            if ctype == "continuous":
+                vals = pd.to_numeric(bdf[col_key], errors="coerce").values.astype(float)
+                if c in ref_medians and np.isfinite(ref_medians[c]) and ref_medians[c] > 0:
+                    med = float(ref_medians[c])
+                else:
+                    med = float(np.nanmedian(vals)) if np.any(np.isfinite(vals)) else 1.0
+                    if not np.isfinite(med) or med <= 0:
+                        med = 1.0
+                    ref_medians[c] = med
+                    if c in req_covs:
+                        warnings_list.append(
+                            f"Mô hình gốc không có ref_median cho '{c}'; tạm dùng median tập ngoại ({med:.3g})."
+                        )
+                n_missing = int(np.sum(~np.isfinite(vals)))
+                if n_missing > 0:
+                    warnings_list.append(
+                        f"Covariate '{c}' có {n_missing} bệnh nhân ngoại bị khuyết; đã điền bằng giá trị quy chiếu tập train ({med:.3g})."
+                    )
+                vals = np.where(np.isfinite(vals), vals, med)
+                cov_dict[c] = np.log(np.maximum(vals, 1e-4) / med)
+            else:
+                raw_s = bdf[col_key].fillna("NA").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+                cinfo = cat_info.get(c, {"ref": "0", "levels": ["0", "1"], "dummies": []})
+                if not cinfo.get("dummies"):
+                    cov_dict[c] = pd.to_numeric(raw_s, errors="coerce").fillna(0.0).values.astype(float)
+                else:
+                    for d_name, lvl in cinfo["dummies"]:
+                        cov_dict[d_name] = (raw_s == str(lvl)).values.astype(float)
+
+        # Ensure time-varying CLCr_CG events exist for every external subject if needed
+        if cov_mode == "time-varying" and "CLCr_CG" in cov_model.get("CL", []):
+            sub_cov = {sid: dict(ev) for sid, ev in d.get("sub_cov_events", {}).items()}
+            for idx_s, sid in enumerate(d["ids"]):
+                if sid not in sub_cov:
+                    sub_cov[sid] = {}
+                if "CLCr_CG" not in sub_cov[sid] or not sub_cov[sid]["CLCr_CG"]:
+                    col_k = "CLCr_CG" if "CLCr_CG" in bdf.columns else (
+                        "CLCr_CG_base" if "CLCr_CG_base" in bdf.columns else None
+                    )
+                    val_b = float(pd.to_numeric(bdf.iloc[idx_s][col_k], errors="coerce")) if col_k else ref_medians.get("CLCr_CG", 80.0)
+                    if not np.isfinite(val_b) or val_b <= 0:
+                        val_b = float(ref_medians.get("CLCr_CG", 80.0))
+                    sub_cov[sid]["CLCr_CG"] = [(0.0, val_b)]
+            d["sub_cov_events"] = sub_cov
+
+        d["cov"] = cov_dict
+        d["ref_medians"] = ref_medians
+        d["cat_info"] = cat_info
+        d["cov_types"] = cov_types
+        d["cov_mode"] = cov_mode
+        d["dose"] = np.zeros((d["N"], 1))
+        if "tinf" not in d:
+            d["tinf"] = float(fixed_spec.get("tinf", 1.0))
+        ext_X = design_matrices(d, names, cov_model)
+        return d, ext_X, warnings_list
+
+    # Case 2: Simple long DataFrame (ID, TIME, DV, DOSE, WT, AGE, SEX)
+    d = prepare_data(ext_source, cov_model=cov_model, cov_mode=cov_mode)
+    d["ref_medians"] = ref_medians
+    d["cat_info"] = cat_info
+    d["cov_types"] = cov_types
+    d["cov_mode"] = cov_mode
+    for c in req_covs:
+        if c not in d["cov"]:
+            raise ValueError(f"Tập dữ liệu ngoại thiếu cột covariate bắt buộc '{c}'.")
+    ext_X = design_matrices(d, names, cov_model)
+    return d, ext_X, warnings_list
+
+
+def _subject_neg_log_posterior(eta, mean_i, om, res, t, y, mk, ds, sub_d, sub_c, sid):
+    """Exact negative log-posterior: -log p(y_i | mu_i + eta; theta_fixed) + 0.5 * sum((eta/om)^2)."""
+    d = res["data"]
+    ll = loglik_rows(
+        (mean_i + eta)[None], res["model_name"], t, y, mk, ds, res["err"],
+        error_model=res["error_model"], const=False, data=d,
+        sub_doses=sub_d, sub_cov=sub_c, beta=res["beta"], cov_model=res["cov_model"],
+        cov_mode=d.get("cov_mode", "time-varying"), tinf=d.get("tinf", 1.0),
+        subject_ids=[sid],
+    )[0]
+    prior_pen = 0.5 * float(np.sum((eta / np.maximum(om, 1e-8)) ** 2))
+    val = -float(ll) + prior_pen
+    return val if np.isfinite(val) else 1e30
+
+
+def _optimize_subject_map(mean_i, om, res, t, y, mk, ds, sub_d, sub_c, sid, n_starts=3):
+    """
+    Tìm nghiệm MAP toàn cục cho 1 cá thể bằng đa điểm khởi tạo (L-BFGS-B + BFGS polish)
+    và tính Hessian số học (xấp xỉ Laplace) + chuẩn gradient tại nghiệm.
+    """
+    P = len(om)
+    om_safe = np.maximum(om, 1e-6)
+    if not np.any(mk):
+        return np.zeros(P), np.diag(om_safe ** 2), 0.0
+
+    def obj(eta):
+        return _subject_neg_log_posterior(eta, mean_i, om_safe, res, t, y, mk, ds, sub_d, sub_c, sid)
+
+    bounds = [(-6.0 * om_safe[j], 6.0 * om_safe[j]) for j in range(P)]
+    starts = [np.zeros(P)]
+    if n_starts >= 2:
+        starts.append(0.5 * om_safe)
+    if n_starts >= 3:
+        starts.append(-0.5 * om_safe)
+
+    best_x = np.zeros(P)
+    best_f = obj(best_x)
+    for x0 in starts:
+        r = minimize(obj, x0, method="L-BFGS-B", bounds=bounds, options={"ftol": 1e-12, "gtol": 1e-8})
+        if np.isfinite(r.fun) and r.fun < best_f:
+            best_f = float(r.fun)
+            best_x = np.asarray(r.x, dtype=float)
+
+    # Unconstrained BFGS polish for tight gradient accuracy (accept if improved & inside safe envelope)
+    r_pol = minimize(obj, best_x, method="BFGS", options={"gtol": 1e-8, "maxiter": 100})
+    if np.isfinite(r_pol.fun) and r_pol.fun <= best_f and np.all(np.abs(r_pol.x) <= 8.0 * om_safe):
+        best_f = float(r_pol.fun)
+        best_x = np.asarray(r_pol.x, dtype=float)
+
+    # Central-difference gradient & Hessian at MAP for convergence check and Laplace covariance
+    h = 1e-4 * np.maximum(om_safe, 0.05)
+    grad = np.zeros(P)
+    H = np.zeros((P, P))
+    f0 = obj(best_x)
+    for j in range(P):
+        ej = np.zeros(P)
+        ej[j] = h[j]
+        fp = obj(best_x + ej)
+        fm = obj(best_x - ej)
+        grad[j] = (fp - fm) / (2.0 * h[j])
+        H[j, j] = (fp - 2.0 * f0 + fm) / (h[j] ** 2)
+        for k in range(j):
+            ek = np.zeros(P)
+            ek[k] = h[k]
+            fpp = obj(best_x + ej + ek)
+            fpm = obj(best_x + ej - ek)
+            fmp = obj(best_x - ej + ek)
+            fmm = obj(best_x - ej - ek)
+            H[j, k] = H[k, j] = (fpp - fpm - fmp + fmm) / (4.0 * h[j] * h[k])
+
+    H = 0.5 * (H + H.T)
+    eigvals, eigvecs = np.linalg.eigh(H)
+    eigvals_safe = np.maximum(eigvals, 1.0 / np.maximum(om_safe ** 2, 1e-6).max() * 0.1)
+    eigvals_safe = np.maximum(eigvals_safe, 1e-4)
+    laplace_cov = eigvecs @ np.diag(1.0 / eigvals_safe) @ eigvecs.T
+    laplace_cov = 0.5 * (laplace_cov + laplace_cov.T)
+    max_grad = float(np.max(np.abs(grad))) if P > 0 else 0.0
+    return best_x, laplace_cov, max_grad
+
+
+def compute_ebe_fixed(ext_res, n_starts=3):
+    """
+    Tính EBE (Conditional Mode / MAP) cho toàn bộ bệnh nhân ngoại với tham số quần thể cố định.
+    Trả về: (phi_hat [N, P], eta_hat [N, P], laplace_cov [N, P, P], max_grad_norm)
+    """
+    mean = pop_mean_phi(ext_res)
+    om = np.asarray(ext_res["omega"], dtype=float)
+    d = ext_res["data"]
+    N, P = d["N"], len(ext_res["names"])
+    eta_hat = np.zeros((N, P))
+    laplace_cov = np.zeros((N, P, P))
+    max_grad_all = 0.0
+
+    for i in range(N):
+        sid = d["ids"][i] if "ids" in d else i
+        t, y, mk, ds, sub_d, sub_c = _subj(ext_res, i)
+        e_opt, cov_i, g_norm = _optimize_subject_map(
+            mean[i], om, ext_res, t, y, mk, ds, sub_d, sub_c, sid, n_starts=n_starts
+        )
+        eta_hat[i] = e_opt
+        laplace_cov[i] = cov_i
+        if g_norm > max_grad_all:
+            max_grad_all = g_norm
+
+    phi_hat = mean + eta_hat
+    return phi_hat, eta_hat, laplace_cov, max_grad_all
+
+
+def sample_conditional_distribution_fixed(ext_res, phi_hat, laplace_cov,
+                                          n_burn=150, n_draws=250, thin=1, seed=42):
+    """
+    Lấy mẫu Phân phối có Điều kiện p(phi_i | y_i; theta_fixed) bằng Adaptive Random-Walk
+    Metropolis-Hastings (chuẩn tác vụ Conditional Distribution trong Monolix).
+    Trả về dict: cond_mean [N,P], cond_sd [N,P], cond_samples [n_draws,N,P], accept_rate.
+    """
+    rng = np.random.default_rng(seed)
+    mean = pop_mean_phi(ext_res)
+    om = np.maximum(np.asarray(ext_res["omega"], dtype=float), 1e-6)
+    d = ext_res["data"]
+    N, P = d["N"], len(ext_res["names"])
+
+    samples = np.zeros((n_draws, N, P))
+    total_acc = 0
+    total_prop = 0
+
+    for i in range(N):
+        sid = d["ids"][i] if "ids" in d else i
+        t, y, mk, ds, sub_d, sub_c = _subj(ext_res, i)
+        if not np.any(mk):
+            samples[:, i, :] = mean[i] + om * rng.standard_normal((n_draws, P))
+            continue
+
+        # Cholesky factor of Laplace posterior covariance
+        cov_i = laplace_cov[i] + 1e-10 * np.eye(P)
+        L_prop = np.linalg.cholesky(cov_i)
+        scale = 2.38 / np.sqrt(max(P, 1))
+
+        cur_eta = (phi_hat[i] - mean[i]).copy()
+        cur_nlp = _subject_neg_log_posterior(cur_eta, mean[i], om, ext_res, t, y, mk, ds, sub_d, sub_c, sid)
+
+        n_total = n_burn + n_draws * thin
+        acc_win = 0
+        draw_idx = 0
+        for step in range(n_total):
+            prop_eta = cur_eta + scale * (L_prop @ rng.standard_normal(P))
+            prop_nlp = _subject_neg_log_posterior(prop_eta, mean[i], om, ext_res, t, y, mk, ds, sub_d, sub_c, sid)
+            log_alpha = cur_nlp - prop_nlp
+            if log_alpha >= 0.0 or np.log(rng.random()) < log_alpha:
+                cur_eta = prop_eta
+                cur_nlp = prop_nlp
+                acc_win += 1
+                if step >= n_burn:
+                    total_acc += 1
+            if step >= n_burn:
+                total_prop += 1
+
+            # Adapt step scale during burn-in every 25 iterations (target ~30% acceptance)
+            if step < n_burn and (step + 1) % 25 == 0:
+                rate = acc_win / 25.0
+                if rate > 0.42:
+                    scale *= 1.25
+                elif rate < 0.20:
+                    scale *= 0.80
+                scale = float(np.clip(scale, 0.15, 5.0))
+                acc_win = 0
+
+            if step >= n_burn and (step - n_burn) % thin == 0:
+                samples[draw_idx, i, :] = mean[i] + cur_eta
+                draw_idx += 1
+
+    cond_mean = samples.mean(axis=0)
+    cond_sd = np.maximum(samples.std(axis=0, ddof=1) if n_draws > 1 else np.zeros((N, P)), 1e-4)
+    accept_rate = float(total_acc / max(total_prop, 1))
+    return {
+        "cond_mean": cond_mean,
+        "cond_sd": cond_sd,
+        "cond_samples": samples,
+        "accept_rate": accept_rate,
+    }
+
+
+def compute_sequential_bayesian_forecast(ext_res, mode="sequential"):
+    """
+    Dự đoán Bayesian Tuần tự thực sự ngoài mẫu (Strictly Causal Out-of-Sample TDM Forecasting):
+    - mode='sequential': Với mỗi bệnh nhân có >=2 mẫu (theo thứ tự thời gian), dùng y_1..y_k
+      ước lượng MAP eta^(1:k), rồi dự đoán y_{k+1}.
+    - mode='first_sample': Dùng duy nhất mẫu đầu tiên y_1 ước lượng eta^(1), rồi dự đoán y_2..y_{n_i}.
+
+    Đảm bảo tuyệt đối KHÔNG rò rỉ thông tin tương lai (y_{k+1} không xuất hiện trong mặt nạ tối ưu).
+    """
+    mean = pop_mean_phi(ext_res)
+    om = np.maximum(np.asarray(ext_res["omega"], dtype=float), 1e-6)
+    d = ext_res["data"]
+    mn = ext_res["model_name"]
+    rows = []
+
+    for i in range(d["N"]):
+        sid = d["ids"][i] if "ids" in d else i
+        t, y, mk, ds, sub_d, sub_c = _subj(ext_res, i)
+        obs_idx = np.where(mk[0])[0]
+        if len(obs_idx) < 2:
+            continue
+        # Ensure strict chronological ordering
+        obs_idx = obs_idx[np.argsort(t[0, obs_idx])]
+
+        # Population PRED for comparison on the exact same forecasted points
+        pred_row = predict(
+            mn, t, ds, mean[i:i + 1], data=d, sub_doses=sub_d, sub_cov=sub_c,
+            beta=ext_res["beta"], cov_model=ext_res["cov_model"],
+            cov_mode=d.get("cov_mode", "time-varying"), tinf=d.get("tinf", 1.0),
+            subject_ids=[sid],
+        )[0]
+
+        cached_first_eta = None
+        for k in range(1, len(obs_idx)):
+            target_j = int(obs_idx[k])
+            if mode == "first_sample":
+                hist_idx = obs_idx[:1]
+                if cached_first_eta is None:
+                    mk_hist = np.zeros_like(mk, dtype=bool)
+                    mk_hist[0, hist_idx] = True
+                    cached_first_eta, _, _ = _optimize_subject_map(
+                        mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid, n_starts=2
+                    )
+                eta_hist = cached_first_eta
+            else:
+                hist_idx = obs_idx[:k]
+                mk_hist = np.zeros_like(mk, dtype=bool)
+                mk_hist[0, hist_idx] = True
+                eta_hist, _, _ = _optimize_subject_map(
+                    mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid, n_starts=2
+                )
+
+            phi_hist = (mean[i] + eta_hist)[None]
+            c_bpred = float(predict(
+                mn, t[:, target_j:target_j + 1], ds, phi_hist, data=d,
+                sub_doses=sub_d, sub_cov=sub_c, beta=ext_res["beta"],
+                cov_model=ext_res["cov_model"], cov_mode=d.get("cov_mode", "time-varying"),
+                tinf=d.get("tinf", 1.0), subject_ids=[sid],
+            )[0, 0])
+
+            dv_val = float(y[0, target_j])
+            pred_val = float(pred_row[target_j])
+            rows.append({
+                "ID": sid,
+                "TIME": float(t[0, target_j]),
+                "DV": dv_val,
+                "PRED": pred_val,
+                "BPRED": c_bpred,
+                "n_prior_samples": int(len(hist_idx)),
+                "PE_PRED (%)": (pred_val - dv_val) / dv_val * 100.0 if dv_val > 0 else np.nan,
+                "PE_BPRED (%)": (c_bpred - dv_val) / dv_val * 100.0 if dv_val > 0 else np.nan,
+            })
+
+    return pd.DataFrame(rows)
+
+
+def compute_prediction_metrics(y_obs, y_pred, n_boot=1000, seed=42):
+    """
+    Tính bộ chỉ số hiệu năng dự đoán chuẩn Sheiner & Beal (1981) và PopPK lâm sàng:
+    MPE (%), MDPE (%) + 95% CI, MDAPE (%) + 95% CI, RMSE, rRMSE (%), MAE, F20 (%), F30 (%).
+    """
+    obs = np.asarray(y_obs, dtype=float)
+    pred = np.asarray(y_pred, dtype=float)
+    valid = np.isfinite(obs) & np.isfinite(pred) & (obs > 0)
+    obs, pred = obs[valid], pred[valid]
+    n = int(len(obs))
+    if n == 0:
+        return {
+            "n": 0, "mpe": np.nan, "mdpe": np.nan, "mdpe_ci": (np.nan, np.nan),
+            "mdape": np.nan, "mdape_ci": (np.nan, np.nan), "mae": np.nan,
+            "rmse": np.nan, "rrmse": np.nan, "f20": np.nan, "f30": np.nan,
+            "clinical_pass": False, "pe": np.array([]),
+        }
+
+    err = pred - obs
+    pe = (err / obs) * 100.0
+    ape = np.abs(pe)
+
+    mpe = float(np.mean(pe))
+    mdpe = float(np.median(pe))
+    mdape = float(np.median(ape))
+    mae = float(np.mean(np.abs(err)))
+    rmse = float(np.sqrt(np.mean(err ** 2)))
+    rrmse = float(rmse / np.mean(obs) * 100.0)
+    f20 = float(np.mean(ape <= 20.0) * 100.0)
+    f30 = float(np.mean(ape <= 30.0) * 100.0)
+
+    # Non-parametric bootstrap 95% CI for MDPE & MDAPE
+    if n >= 2 and n_boot > 0:
+        rng = np.random.default_rng(seed)
+        idx = rng.integers(0, n, size=(n_boot, n))
+        b_mdpe = np.median(pe[idx], axis=1)
+        b_mdape = np.median(ape[idx], axis=1)
+        mdpe_ci = (float(np.percentile(b_mdpe, 2.5)), float(np.percentile(b_mdpe, 97.5)))
+        mdape_ci = (float(np.percentile(b_mdape, 2.5)), float(np.percentile(b_mdape, 97.5)))
+    else:
+        mdpe_ci = (mdpe, mdpe)
+        mdape_ci = (mdape, mdape)
+
+    clinical_pass = (abs(mdpe) <= 20.0) and (mdape <= 30.0) and (f20 >= 35.0) and (f30 >= 50.0)
+    return {
+        "n": n,
+        "mpe": mpe,
+        "mdpe": mdpe,
+        "mdpe_ci": mdpe_ci,
+        "mdape": mdape,
+        "mdape_ci": mdape_ci,
+        "mae": mae,
+        "rmse": rmse,
+        "rrmse": rrmse,
+        "f20": f20,
+        "f30": f30,
+        "clinical_pass": bool(clinical_pass),
+        "pe": pe,
+    }
+
+
+def compute_npde_tests(npde_values):
+    """
+    Bộ kiểm định thống kê NPDE chuẩn Comets–Brendel–Mentré (2006/2008) & Monolix:
+    1. Mean = 0: Wilcoxon signed-rank test (p_mean)
+    2. Variance = 1: Fisher variance test dựa trên phân phối chi^2_{n-1} hai phía (p_var)
+    3. Normality: Shapiro-Wilk test (p_dist; fallback KS nếu n > 5000)
+    4. Global Bonferroni-adjusted p-value = min(1, 3 * min(p_mean, p_var, p_dist))
+    """
+    vals = np.asarray(npde_values, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    n = int(len(vals))
+    if n < 3:
+        return {
+            "n": n, "mean": np.nan, "se_mean": np.nan, "sd": np.nan, "variance": np.nan,
+            "skewness": np.nan, "kurtosis": np.nan,
+            "stat_wilcoxon": np.nan, "p_mean": np.nan,
+            "stat_fisher": np.nan, "p_var": np.nan,
+            "stat_normality": np.nan, "p_dist": np.nan, "normality_test": "Shapiro-Wilk",
+            "p_global": np.nan, "pass_global": False,
+        }
+
+    mean_v = float(np.mean(vals))
+    var_v = float(np.var(vals, ddof=1))
+    sd_v = float(np.sqrt(max(var_v, 0.0)))
+    se_mean = float(sd_v / np.sqrt(n))
+    skew_v = float(skew(vals, bias=False)) if n >= 3 else np.nan
+    kurt_v = float(kurtosis(vals, bias=False)) if n >= 4 else np.nan
+
+    # 1. Wilcoxon signed-rank test (H0: median/mean = 0)
+    if np.allclose(vals, 0.0):
+        stat_w, p_mean = 0.0, 1.0
+    else:
+        w_res = wilcoxon(vals, alternative="two-sided")
+        stat_w, p_mean = float(w_res.statistic), float(w_res.pvalue)
+
+    # 2. Fisher variance test (H0: sigma^2 = 1) -> (n-1)*s^2 ~ chi2(n-1)
+    chi2_stat = float((n - 1) * var_v)
+    cdf_val = float(chi2.cdf(chi2_stat, df=n - 1))
+    p_var = float(min(1.0, 2.0 * min(cdf_val, 1.0 - cdf_val)))
+
+    # 3. Normality test: Shapiro-Wilk (n <= 5000), else KS
+    if n <= 5000:
+        sw_stat, p_dist = shapiro(vals)
+        norm_name = "Shapiro-Wilk"
+    else:
+        sw_stat, p_dist = kstest(vals, "norm")
+        norm_name = "Kolmogorov-Smirnov"
+    stat_norm, p_dist = float(sw_stat), float(p_dist)
+
+    # 4. Global Bonferroni-adjusted p-value
+    p_global = float(min(1.0, 3.0 * min(p_mean, p_var, p_dist)))
+
+    return {
+        "n": n,
+        "mean": mean_v,
+        "se_mean": se_mean,
+        "sd": sd_v,
+        "variance": var_v,
+        "skewness": skew_v,
+        "kurtosis": kurt_v,
+        "stat_wilcoxon": stat_w,
+        "p_mean": p_mean,
+        "stat_fisher": chi2_stat,
+        "p_var": p_var,
+        "stat_normality": stat_norm,
+        "p_dist": p_dist,
+        "normality_test": norm_name,
+        "p_global": p_global,
+        "pass_global": bool(p_global >= 0.05),
+    }
+
+
+def _compute_vpc_summary(vpc_df, diag_table, pi=(10, 50, 90)):
+    """Định lượng mức độ khớp của External VPC: tỷ lệ bin đạt chuẩn & tỷ lệ điểm ngoài PI."""
+    if vpc_df is None or len(vpc_df) == 0:
+        return {"n_bins": 0, "pct_bins_in_ci": np.nan, "pct_obs_outside_pi": np.nan, "target_outside_pct": 100.0 - (pi[-1] - pi[0])}
+    q_lo, q_med, q_hi = pi[0], pi[1], pi[2]
+    in_ci_checks = []
+    for _, row in vpc_df.iterrows():
+        for q in (q_lo, q_med, q_hi):
+            in_ci_checks.append(row[f"lo{q}"] <= row[f"obs{q}"] <= row[f"hi{q}"])
+    pct_bins_in_ci = float(np.mean(in_ci_checks) * 100.0) if in_ci_checks else np.nan
+
+    # Estimate fraction of external observations falling outside [med_lo, med_hi] interpolated over TIME
+    pct_outside = np.nan
+    if diag_table is not None and len(diag_table) > 0 and len(vpc_df) >= 1:
+        t_obs = diag_table["TIME"].values
+        y_obs = diag_table["DV"].values
+        t_v = vpc_df["TIME"].values
+        lo_band = np.interp(t_obs, t_v, vpc_df[f"med{q_lo}"].values)
+        hi_band = np.interp(t_obs, t_v, vpc_df[f"med{q_hi}"].values)
+        pct_outside = float(np.mean((y_obs < lo_band) | (y_obs > hi_band)) * 100.0)
+
+    return {
+        "n_bins": int(len(vpc_df)),
+        "pct_bins_in_ci": pct_bins_in_ci,
+        "pct_obs_outside_pi": pct_outside,
+        "target_outside_pct": float(100.0 - (q_hi - q_lo)),
+    }
+
+
+def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is=1500,
+                            run_mcmc=True, run_seq_bayes=True, seq_mode="sequential",
+                            vpc_pi=(10, 50, 90), vpc_pcorr=False, seed=42):
+    """
+    Chạy quy trình Thẩm định Ngoại (External Validation) chuẩn Monolix trên tập dữ liệu độc lập
+    với toàn bộ tham số quần thể (theta, beta, omega, err) và ref_medians được KHÓA CỐ ĐỊNH.
+    """
+    ext_data, ext_X, warnings_list = prepare_external_data(ext_source, fixed_spec)
+
+    ext_res = {
+        "model_name": fixed_spec["model_name"],
+        "names": list(fixed_spec["names"]),
+        "beta": [b.copy() for b in fixed_spec["beta"]],
+        "omega": fixed_spec["omega"].copy(),
+        "err": fixed_spec["err"].copy(),
+        "error_model": fixed_spec["error_model"],
+        "cov_model": {p: list(v) for p, v in fixed_spec["cov_model"].items()},
+        "data": ext_data,
+        "X": ext_X,
+    }
+
+    # 1. MAP / EBE trên tập ngoại (Fixed population parameters)
+    phi_hat, eta_hat, laplace_cov, max_grad_norm = compute_ebe_fixed(ext_res, n_starts=3)
+    ext_res["phi_hat"] = phi_hat
+
+    # 2. MCMC Conditional Distribution -> cond_mean, cond_sd -> External -2LL (Importance Sampling)
+    if run_mcmc:
+        mcmc_out = sample_conditional_distribution_fixed(
+            ext_res, phi_hat, laplace_cov, n_burn=150, n_draws=250, thin=1, seed=seed
+        )
+        ext_res["cond_mean"] = mcmc_out["cond_mean"]
+        ext_res["cond_sd"] = mcmc_out["cond_sd"]
+        ext_res["cond_samples"] = mcmc_out["cond_samples"]
+        mcmc_accept_rate = mcmc_out["accept_rate"]
+    else:
+        ext_res["cond_mean"] = phi_hat.copy()
+        ext_res["cond_sd"] = np.sqrt(np.maximum(np.diagonal(laplace_cov, axis1=1, axis2=2), 1e-6))
+        mcmc_accept_rate = np.nan
+
+    ll_ext, mc_se_ext = loglik_is(ext_res, n_is=n_is, seed=seed + 2)
+    ic_ext = {
+        "ll": float(ll_ext),
+        "m2ll": float(-2.0 * ll_ext),
+        "mc_se": float(mc_se_ext),
+        "m2ll_per_obs": float(-2.0 * ll_ext / max(ext_data["nobs"], 1)),
+    }
+
+    # 3. Diagnostics trên tập ngoại: PRED, IPRED, IWRES, PWRES, NPDE (Cholesky decorrelation)
+    diag = compute_diagnostics(ext_res, phi_hat, K=K_npde, seed=seed + 1)
+    tt = diag["table"]
+    npde_tests = compute_npde_tests(tt["NPDE"].values)
+
+    # 4. Prediction Metrics Tầng 1 (PRED) & Tầng 2a (IPRED)
+    metrics_pred = compute_prediction_metrics(tt["DV"].values, tt["PRED"].values, n_boot=1000, seed=seed + 3)
+    metrics_ipred = compute_prediction_metrics(tt["DV"].values, tt["IPRED"].values, n_boot=1000, seed=seed + 4)
+
+    # 5. Tầng 2b: Sequential Bayesian Forecasting (True Out-of-Sample TDM)
+    if run_seq_bayes:
+        seq_df = compute_sequential_bayesian_forecast(ext_res, mode=seq_mode)
+        metrics_bpred = (
+            compute_prediction_metrics(seq_df["DV"].values, seq_df["BPRED"].values, n_boot=1000, seed=seed + 5)
+            if len(seq_df) > 0 else compute_prediction_metrics([], [])
+        )
+        metrics_pred_on_seq = (
+            compute_prediction_metrics(seq_df["DV"].values, seq_df["PRED"].values, n_boot=1000, seed=seed + 6)
+            if len(seq_df) > 0 else compute_prediction_metrics([], [])
+        )
+    else:
+        seq_df = pd.DataFrame()
+        metrics_bpred = compute_prediction_metrics([], [])
+        metrics_pred_on_seq = compute_prediction_metrics([], [])
+
+    # 6. Tầng 3: External VPC / pcVPC
+    vpc_df = run_vpc(ext_res, n_rep=n_vpc, n_bins=min(10, max(3, ext_data["nobs"] // 15)),
+                     pcorr=vpc_pcorr, pi=vpc_pi, ci=90, seed=seed + 7)
+    vpc_summary = _compute_vpc_summary(vpc_df, tt, pi=vpc_pi)
+
+    # 7. Individual EBE Table
+    mean_pop = pop_mean_phi(ext_res)
+    ebe_rows = []
+    for i, sid in enumerate(ext_data["ids"]):
+        row_d = {"ID": sid, "n_obs": int(ext_data["mask"][i].sum())}
+        for j, p in enumerate(ext_res["names"]):
+            row_d[f"{p}_pop"] = round(float(np.exp(mean_pop[i, j])), 4)
+            row_d[f"{p}_ebe"] = round(float(np.exp(phi_hat[i, j])), 4)
+            row_d[f"eta_{p}"] = round(float(eta_hat[i, j]), 4)
+        ebe_rows.append(row_d)
+    ebe_table = pd.DataFrame(ebe_rows)
+
+    return {
+        "fixed_spec": fixed_spec,
+        "ext_res": ext_res,
+        "diag": diag,
+        "npde_tests": npde_tests,
+        "metrics_pred": metrics_pred,
+        "metrics_bpred": metrics_bpred,
+        "metrics_pred_on_seq": metrics_pred_on_seq,
+        "metrics_ipred": metrics_ipred,
+        "seq_table": seq_df,
+        "seq_mode": seq_mode,
+        "vpc": vpc_df,
+        "vpc_pi": vpc_pi,
+        "vpc_pcorr": vpc_pcorr,
+        "vpc_summary": vpc_summary,
+        "ic_ext": ic_ext,
+        "ebe_table": ebe_table,
+        "max_grad_norm": float(max_grad_norm),
+        "mcmc_accept_rate": float(mcmc_accept_rate) if np.isfinite(mcmc_accept_rate) else np.nan,
+        "warnings": warnings_list,
     }

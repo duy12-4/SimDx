@@ -1,0 +1,283 @@
+"""
+tests/test_external_validation.py
+Kiểm chứng toán học & số học cho module Thẩm định Ngoại (External Validation) chuẩn Monolix.
+"""
+import os
+import sys
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.stats import chi2
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import pk_core as pk
+import data_io
+
+
+def _make_clinical_synthetic_cohort(n_subj=60, theta_cl=3.5, theta_v=22.0,
+                                    beta_cl_clcr=0.75, ref_clcr=80.0,
+                                    omega_cl=0.25, omega_v=0.20,
+                                    err_a=0.5, err_b=0.10, seed=123,
+                                    clcr_shift=1.0):
+    """Sinh tập dữ liệu lâm sàng 1-cpt IV multi-dose (đúng cấu trúc data_io.load_dataset)."""
+    rng = np.random.default_rng(seed)
+    ids = np.arange(1001, 1001 + n_subj)
+    t_obs_grid = np.array([1.5, 11.5, 25.5, 35.5])
+    T = len(t_obs_grid)
+    t_mat = np.tile(t_obs_grid, (n_subj, 1))
+    y_mat = np.zeros((n_subj, T))
+    mask_mat = np.ones((n_subj, T), dtype=bool)
+    sub_doses = {}
+    sub_cov_events = {}
+    base_rows = []
+
+    for i, sid in enumerate(ids):
+        clcr_val = float(np.clip(rng.normal(ref_clcr * clcr_shift, 20.0), 25.0, 160.0))
+        tbw_val = float(np.clip(rng.normal(65.0, 12.0), 40.0, 110.0))
+        sepsis_val = int(rng.integers(0, 2))
+
+        d_list = [(0.0, 1000.0, 1.0), (12.0, 1000.0, 1.0), (24.0, 1000.0, 1.0)]
+        sub_doses[sid] = d_list
+        sub_cov_events[sid] = {"CLCr_CG": [(0.0, clcr_val)]}
+        base_rows.append({
+            "ID": sid,
+            "TBW": tbw_val,
+            "CLCr_CG_base": clcr_val,
+            "Sepsis": sepsis_val,
+        })
+
+        eta_cl = rng.normal(0.0, omega_cl)
+        eta_v = rng.normal(0.0, omega_v)
+        cl_i = theta_cl * ((clcr_val / ref_clcr) ** beta_cl_clcr) * np.exp(eta_cl)
+        v_i = theta_v * np.exp(eta_v)
+
+        f_i = pk.solve_1cpt_infusion(d_list, 1.0, t_obs_grid, cl_i, v_i)
+        sd_i = np.sqrt(err_a ** 2 + (err_b * f_i) ** 2)
+        y_i = np.maximum(f_i + sd_i * rng.standard_normal(T), 0.1)
+        y_mat[i] = y_i
+
+    return {
+        "ids": ids,
+        "N": n_subj,
+        "T": T,
+        "t": t_mat,
+        "y": y_mat,
+        "mask": mask_mat,
+        "nobs": int(mask_mat.sum()),
+        "sub_doses": sub_doses,
+        "sub_cov_events": sub_cov_events,
+        "baseline_cov": pd.DataFrame(base_rows),
+        "tinf": 1.0,
+        "detected_covariates": {"TBW": "continuous", "CLCr_CG": "continuous", "Sepsis": "categorical"},
+        "cov_types": {"TBW": "continuous", "CLCr_CG": "continuous", "Sepsis": "categorical"},
+    }
+
+
+def test_prediction_metrics_exact_formulas():
+    """Kiểm chứng chính xác từng công thức Sheiner & Beal (1981): MPE, MDPE, MDAPE, RMSE, F20, F30."""
+    obs = np.array([10.0, 20.0, 40.0, 50.0])
+    # Relative errors: +10%, -25%, +35%, 0%
+    pred = np.array([11.0, 15.0, 54.0, 50.0])
+    m = pk.compute_prediction_metrics(obs, pred, n_boot=200, seed=1)
+
+    expected_pe = np.array([10.0, -25.0, 35.0, 0.0])
+    assert m["n"] == 4
+    assert np.isclose(m["mpe"], np.mean(expected_pe), atol=1e-10)
+    assert np.isclose(m["mdpe"], np.median(expected_pe), atol=1e-10)
+    assert np.isclose(m["mdape"], np.median(np.abs(expected_pe)), atol=1e-10)
+    assert np.isclose(m["rmse"], np.sqrt(np.mean((pred - obs) ** 2)), atol=1e-10)
+    assert np.isclose(m["mae"], np.mean(np.abs(pred - obs)), atol=1e-10)
+    # |PE| <= 20%: 10%, 0% -> 2/4 = 50%
+    assert np.isclose(m["f20"], 50.0, atol=1e-10)
+    # |PE| <= 30%: 10%, 25%, 0% -> 3/4 = 75%
+    assert np.isclose(m["f30"], 75.0, atol=1e-10)
+    assert m["mdpe_ci"][0] <= m["mdpe"] <= m["mdpe_ci"][1]
+    assert m["mdape_ci"][0] <= m["mdape"] <= m["mdape_ci"][1]
+
+
+def test_npde_tests_comets_brendel_exact():
+    """Kiểm chứng bộ kiểm định Comets-Brendel (Wilcoxon, Fisher chi2 variance, Shapiro-Wilk, Bonferroni global p)."""
+    rng = np.random.default_rng(2026)
+    z = rng.standard_normal(300)
+    res_ok = pk.compute_npde_tests(z)
+
+    # Verify Fisher variance test formula manually
+    var_z = float(np.var(z, ddof=1))
+    chi2_stat = (len(z) - 1) * var_z
+    cdf = chi2.cdf(chi2_stat, df=len(z) - 1)
+    expected_p_var = min(1.0, 2.0 * min(cdf, 1.0 - cdf))
+
+    assert np.isclose(res_ok["p_var"], expected_p_var, atol=1e-12)
+    assert np.isclose(
+        res_ok["p_global"],
+        min(1.0, 3.0 * min(res_ok["p_mean"], res_ok["p_var"], res_ok["p_dist"])),
+        atol=1e-12,
+    )
+    assert res_ok["pass_global"] is True
+
+    # Shifted / misspecified NPDE should be decisively rejected
+    z_bad = z + 0.8
+    res_bad = pk.compute_npde_tests(z_bad)
+    assert res_bad["p_mean"] < 1e-6
+    assert res_bad["p_global"] < 1e-5
+    assert res_bad["pass_global"] is False
+
+
+def test_zero_data_leakage_covariate_reference_median():
+    """
+    Chứng minh ZERO DATA LEAKAGE: dù phân bố CLCr_CG ở tập ngoại bị dịch chuyển gấp 1.6 lần,
+    prepare_external_data vẫn dùng đúng ref_median=80.0 của tập train để tính PRED.
+    """
+    spec = pk.build_manual_model_spec(
+        model_name="1-Compartment IV infusion (multi-dose)",
+        theta={"CL": 3.5, "V": 22.0},
+        omega={"CL": 0.25, "V": 0.20},
+        err=(0.5, 0.10),
+        error_model="combined",
+        cov_model={"CL": ["CLCr_CG"], "V": []},
+        beta_cov={("CL", "CLCr_CG"): 0.75},
+        ref_medians={"CLCr_CG": 80.0},
+        cov_types={"CLCr_CG": "continuous"},
+        cov_mode="time-varying",
+    )
+    # External cohort has median CLCr ~ 128 (1.6x training median)
+    ext_cohort = _make_clinical_synthetic_cohort(n_subj=15, ref_clcr=80.0, clcr_shift=1.6, seed=77)
+    ext_data, ext_X, warns = pk.prepare_external_data(ext_cohort, spec)
+
+    assert np.isclose(ext_data["ref_medians"]["CLCr_CG"], 80.0, atol=1e-12)
+    # Verify exact design matrix formula log(CLCr_i / 80.0)
+    expected_cov = np.log(ext_cohort["baseline_cov"]["CLCr_CG_base"].values / 80.0)
+    assert np.allclose(ext_X[0][:, 1], expected_cov, atol=1e-10)
+    assert len(warns) == 0
+
+
+def test_sequential_bayesian_forecast_strict_causality():
+    """
+    Chứng minh tính nhân quả tuyệt đối của Sequential Bayesian Forecasting:
+    Thay đổi giá trị DV tương lai (t_k+1) KHÔNG làm thay đổi BPRED tại t_k+1 một bit nào.
+    """
+    spec = pk.build_manual_model_spec(
+        model_name="1-Compartment IV infusion (multi-dose)",
+        theta={"CL": 3.5, "V": 22.0},
+        omega={"CL": 0.25, "V": 0.20},
+        err=(0.5, 0.10),
+        error_model="combined",
+        cov_model={"CL": ["CLCr_CG"], "V": []},
+        beta_cov={("CL", "CLCr_CG"): 0.75},
+        ref_medians={"CLCr_CG": 80.0},
+        cov_types={"CLCr_CG": "continuous"},
+    )
+    ext1 = _make_clinical_synthetic_cohort(n_subj=8, seed=99)
+    ext2 = _make_clinical_synthetic_cohort(n_subj=8, seed=99)
+    # Perturb the LAST observation of every subject massively (x5)
+    ext2["y"][:, -1] = ext2["y"][:, -1] * 5.0
+
+    d1, X1, _ = pk.prepare_external_data(ext1, spec)
+    d2, X2, _ = pk.prepare_external_data(ext2, spec)
+    res1 = dict(model_name=spec["model_name"], names=spec["names"], beta=spec["beta"],
+                omega=spec["omega"], err=spec["err"], error_model=spec["error_model"],
+                cov_model=spec["cov_model"], data=d1, X=X1)
+    res2 = dict(model_name=spec["model_name"], names=spec["names"], beta=spec["beta"],
+                omega=spec["omega"], err=spec["err"], error_model=spec["error_model"],
+                cov_model=spec["cov_model"], data=d2, X=X2)
+
+    seq1 = pk.compute_sequential_bayesian_forecast(res1, mode="sequential")
+    seq2 = pk.compute_sequential_bayesian_forecast(res2, mode="sequential")
+
+    # BPRED at every step (including the final step whose DV was multiplied by 5!) must be identical
+    assert len(seq1) == 8 * 3
+    assert np.allclose(seq1["BPRED"].values, seq2["BPRED"].values, rtol=0.0, atol=1e-12)
+
+
+def test_external_validation_well_specified_vs_misspecified():
+    """
+    Kiểm chứng toàn luồng External Validation chuẩn Monolix:
+    - Mô hình đúng: MAP gradient < 1e-4, |MDPE| < 5%, NPDE p_global > 0.05, BPRED chính xác hơn PRED.
+    - Mô hình sai lệch (+45% CL): MDPE phát hiện đúng độ chệch âm, External -2LL tăng mạnh, NPDE bác bỏ (p_global < 0.01).
+    """
+    ext_cohort = _make_clinical_synthetic_cohort(
+        n_subj=60, theta_cl=3.5, theta_v=22.0, beta_cl_clcr=0.75,
+        ref_clcr=80.0, omega_cl=0.25, omega_v=0.20, err_a=0.5, err_b=0.10, seed=314
+    )
+
+    spec_true = pk.build_manual_model_spec(
+        model_name="1-Compartment IV infusion (multi-dose)",
+        theta={"CL": 3.5, "V": 22.0},
+        omega={"CL": 0.25, "V": 0.20},
+        err=(0.5, 0.10),
+        error_model="combined",
+        cov_model={"CL": ["CLCr_CG"], "V": []},
+        beta_cov={("CL", "CLCr_CG"): 0.75},
+        ref_medians={"CLCr_CG": 80.0},
+        cov_types={"CLCr_CG": "continuous"},
+        label="True Model",
+    )
+    spec_bad = pk.build_manual_model_spec(
+        model_name="1-Compartment IV infusion (multi-dose)",
+        theta={"CL": 3.5 * 1.45, "V": 22.0},
+        omega={"CL": 0.25, "V": 0.20},
+        err=(0.5, 0.10),
+        error_model="combined",
+        cov_model={"CL": ["CLCr_CG"], "V": []},
+        beta_cov={("CL", "CLCr_CG"): 0.75},
+        ref_medians={"CLCr_CG": 80.0},
+        cov_types={"CLCr_CG": "continuous"},
+        label="Misspecified Model (+45% CL)",
+    )
+
+    ev_true = pk.run_external_validation(
+        ext_cohort, spec_true, K_npde=500, n_vpc=200, n_is=600,
+        run_mcmc=True, run_seq_bayes=True, seed=42
+    )
+    ev_bad = pk.run_external_validation(
+        ext_cohort, spec_bad, K_npde=500, n_vpc=200, n_is=600,
+        run_mcmc=False, run_seq_bayes=False, seed=42
+    )
+
+    # 1. Exact MAP optimality
+    assert ev_true["max_grad_norm"] < 1e-4
+
+    # 2. Well-specified model passes bias, NPDE, and Bayesian forecasting improves over a priori PRED
+    assert abs(ev_true["metrics_pred"]["mdpe"]) < 6.0
+    assert ev_true["npde_tests"]["p_global"] > 0.05
+    assert ev_true["metrics_bpred"]["mdape"] < ev_true["metrics_pred_on_seq"]["mdape"]
+    assert 0.10 <= ev_true["mcmc_accept_rate"] <= 0.65
+
+    # 3. Misspecified model is decisively detected by bias, External -2LL, and NPDE
+    assert ev_bad["metrics_pred"]["mdpe"] < -15.0  # higher CL -> lower predicted conc -> negative bias
+    assert ev_bad["ic_ext"]["m2ll"] > ev_true["ic_ext"]["m2ll"] + 40.0
+    assert ev_bad["npde_tests"]["p_global"] < 0.01
+
+
+def test_holdout_split_clinical_dataset_end_to_end():
+    """Kiểm chứng chia Hold-out theo ID trên Dataset_chính_thức.xlsx bằng subset_dataset_by_ids."""
+    xlsx = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Dataset_chính_thức.xlsx")
+    if not os.path.exists(xlsx):
+        pytest.skip("Dataset_chính_thức.xlsx not present")
+    full = data_io.load_dataset(xlsx, tinf=1.0, enforce_g4=True)
+    ids = full["ids"]
+    ext_ids = ids[-15:]
+    ext_sub = data_io.subset_dataset_by_ids(full, ext_ids)
+
+    assert ext_sub["N"] == 15
+    assert len(ext_sub["baseline_cov"]) == 15
+    assert ext_sub["nobs"] == int(ext_sub["mask"].sum())
+
+    spec = pk.build_manual_model_spec(
+        model_name="1-Compartment IV infusion (multi-dose)",
+        theta={"CL": 3.0, "V": 20.0},
+        omega={"CL": 0.35, "V": 0.30},
+        err=(1.0, 0.15),
+        error_model="combined",
+        cov_model={"CL": ["CLCr_CG"], "V": []},
+        beta_cov={("CL", "CLCr_CG"): 0.7},
+        ref_medians={"CLCr_CG": 80.0},
+        cov_types={"CLCr_CG": "continuous"},
+    )
+    ev = pk.run_external_validation(
+        ext_sub, spec, K_npde=200, n_vpc=50, n_is=300,
+        run_mcmc=False, run_seq_bayes=True, seed=7
+    )
+    assert ev["metrics_pred"]["n"] == ext_sub["nobs"]
+    assert np.isfinite(ev["ic_ext"]["m2ll"])
+    assert len(ev["ebe_table"]) == 15

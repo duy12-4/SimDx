@@ -18,7 +18,7 @@ OUTLIER_CRITERIA = [
 ]
 
 
-def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
+def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_outliers=True):
     """
     Load and validate clinical PK dataset.
     
@@ -148,17 +148,18 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
 
     # Flag outliers (NEVER drop or modify)
     outliers = []
-    for crit in OUTLIER_CRITERIA:
-        sid = crit["id"]
-        matches = parsed_df[(parsed_df["ID"] == sid) & is_obs & (parsed_df["DV"] >= crit["dv_min"])]
-        for _, row in matches.iterrows():
-            outliers.append({
-                "ID": int(row["ID"]),
-                "Time": float(row["Time"]),
-                "DV": float(row["DV"]),
-                "Reason": crit["reason"],
-                "Action": "FLAGGED (retained in dataset without modification)",
-            })
+    if flag_default_outliers:
+        for crit in OUTLIER_CRITERIA:
+            sid = crit["id"]
+            matches = parsed_df[(parsed_df["ID"] == sid) & is_obs & (parsed_df["DV"] >= crit["dv_min"])]
+            for _, row in matches.iterrows():
+                outliers.append({
+                    "ID": int(row["ID"]),
+                    "Time": float(row["Time"]),
+                    "DV": float(row["DV"]),
+                    "Reason": crit["reason"],
+                    "Action": "FLAGGED (retained in dataset without modification)",
+                })
 
     # Build per-subject event histories
     unique_ids = np.sort(parsed_df["ID"].unique())
@@ -242,7 +243,7 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
 
     # Build padded matrices for NLME/SAEM
     N = len(unique_ids)
-    T = max(len(o) for o in subject_obs)
+    T = max(1, max((len(o) for o in subject_obs), default=0))
     t_mat = np.zeros((N, T), dtype=float)
     y_mat = np.zeros((N, T), dtype=float)
     mask_mat = np.zeros((N, T), dtype=bool)
@@ -258,6 +259,10 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
             t_mat[i, k:] = times[-1]  # pad with last valid time
 
     # Generate Anomaly Report
+    obs_range_str = (
+        f"{parsed_df[is_obs]['DV'].min():.2f} - {parsed_df[is_obs]['DV'].max():.2f} mg/L"
+        if n_obs > 0 else "N/A (0 observations)"
+    )
     report_lines = [
         "=== CLINICAL DATASET ANOMALY & VALIDATION REPORT ===",
         f"File: {os.path.basename(path)}",
@@ -266,7 +271,7 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True):
         f"Total doses (AMT present): {n_doses}",
         f"Total observations (DV present): {n_obs}",
         f"Configured infusion duration (tinf): {tinf:.2f} h",
-        f"Observation range: {parsed_df[is_obs]['DV'].min():.2f} - {parsed_df[is_obs]['DV'].max():.2f} mg/L",
+        f"Observation range: {obs_range_str}",
         f"Duplicate (ID, Time): 0 (Verified)",
         f"Negative or zero DV: 0 (Verified)",
     ]
@@ -393,6 +398,60 @@ Observations (EVID=0): {(monolix_df['EVID'] == 0).sum()}
         f.write(mapping_doc)
 
     return out_path, doc_path
+
+
+def subset_dataset_by_ids(loaded_data, selected_ids):
+    """
+    Create a clean subset of a loaded clinical dataset containing only `selected_ids`
+    (used for hold-out external validation without mutating the original dataset).
+    """
+    sel_set = set(selected_ids)
+    orig_ids = np.asarray(loaded_data["ids"])
+    keep_idx = [i for i, sid in enumerate(orig_ids) if sid in sel_set]
+    if not keep_idx:
+        raise ValueError("subset_dataset_by_ids: no matching subject IDs found.")
+
+    new_ids = orig_ids[keep_idx]
+    mask_sub = loaded_data["mask"][keep_idx]
+    max_obs = max(1, int(mask_sub.sum(axis=1).max()))
+    t_sub = loaded_data["t"][keep_idx, :max_obs].copy()
+    y_sub = loaded_data["y"][keep_idx, :max_obs].copy()
+    mask_sub = mask_sub[:, :max_obs].copy()
+
+    sub_doses = {sid: list(loaded_data["sub_doses"][sid]) for sid in new_ids if sid in loaded_data.get("sub_doses", {})}
+    sub_cov_events = {
+        sid: {k: list(v) for k, v in loaded_data["sub_cov_events"][sid].items()}
+        for sid in new_ids if sid in loaded_data.get("sub_cov_events", {})
+    }
+    bdf = loaded_data["baseline_cov"]
+    bdf_sub = bdf[bdf["ID"].isin(sel_set)].copy()
+    bdf_sub = bdf_sub.set_index("ID").loc[new_ids].reset_index()
+
+    raw_df = loaded_data["raw_df"]
+    clean_df = loaded_data["clean_df"]
+    raw_sub = raw_df[raw_df["ID"].isin(sel_set)].copy()
+    clean_sub = clean_df[clean_df["ID"].isin(sel_set)].copy()
+    outliers_sub = [o for o in loaded_data.get("outliers", []) if o.get("ID") in sel_set]
+
+    return {
+        "raw_df": raw_sub,
+        "clean_df": clean_sub,
+        "ids": new_ids,
+        "N": len(new_ids),
+        "T": max_obs,
+        "t": t_sub,
+        "y": y_sub,
+        "mask": mask_sub,
+        "nobs": int(mask_sub.sum()),
+        "sub_doses": sub_doses,
+        "sub_cov_events": sub_cov_events,
+        "baseline_cov": bdf_sub,
+        "outliers": outliers_sub,
+        "anomaly_report": f"Subset cohort: N={len(new_ids)} subjects, nobs={int(mask_sub.sum())} observations.",
+        "tinf": float(loaded_data.get("tinf", 1.0)),
+        "detected_covariates": dict(loaded_data.get("detected_covariates", {})),
+        "cov_types": dict(loaded_data.get("cov_types", loaded_data.get("detected_covariates", {}))),
+    }
 
 
 if __name__ == "__main__":
