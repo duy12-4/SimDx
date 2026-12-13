@@ -2058,8 +2058,11 @@ def build_manual_model_spec(model_name, theta, omega, err, error_model="combined
     ref_meds = {k: float(v) for k, v in (ref_medians or {}).items()}
     c_types = dict(cov_types or {})
     c_info = dict(cat_info or {})
+    dummy_names = {dn for ci in c_info.values() for dn, _ in ci.get("dummies", [])}
     for p, clist in cov_model.items():
         for c in clist:
+            if c in dummy_names:
+                continue
             if c not in c_types:
                 c_types[c] = "continuous" if c in ref_meds else "categorical"
             if c_types[c] == "categorical" and c not in c_info:
@@ -2102,6 +2105,7 @@ def prepare_external_data(ext_source, fixed_spec):
     # Case 1: Clinical dataset dict from data_io.load_dataset / subset_dataset_by_ids
     if isinstance(ext_source, dict) and "sub_doses" in ext_source:
         d = dict(ext_source)
+        d["ext_cov_types"] = dict(ext_source.get("cov_types", ext_source.get("detected_covariates", {})))
         bdf = d["baseline_cov"]
         cov_dict = {}
 
@@ -2753,7 +2757,7 @@ def compute_external_monolix_tests(ext_res, diag, eta_mode, eta_mean=None, cond_
     # 5. Random Effects vs Covariates Correlation (Monolix correlationRandomEffectsCovariates.txt)
     re_cov_rows = []
     bdf = d.get("baseline_cov")
-    cov_types = d.get("cov_types", d.get("detected_covariates", {}))
+    cov_types = d.get("ext_cov_types") or d.get("cov_types", d.get("detected_covariates", {}))
     if bdf is not None and len(bdf) == d["N"]:
         for cname, ctype in cov_types.items():
             if ctype == "ignore":
@@ -2807,13 +2811,15 @@ def compute_external_monolix_tests(ext_res, diag, eta_mode, eta_mean=None, cond_
 def generate_monolix_fixed_mlxtran(fixed_spec, ext_csv_filename="external_data.csv",
                                    export_dir="mlx_external_validation"):
     """
-    Xuất tệp dự án Monolix 2024R1 (.mlxtran) với toàn bộ tham số quần thể được khóa `method=FIXED`
-    và phương trình covariate căn theo `ref_medians` của tập huấn luyện.
+    Xuất tệp dự án Monolix 2024R1 (.mlxtran) với toàn bộ tham số quần thể được khóa `method=FIXED`,
+    phương trình covariate liên tục `t{Cov} = log(Cov/Ref_train)` và covariate phân loại
+    (nhóm tham chiếu đứng đầu, hệ số 0) đúng theo ma trận Parameter~Covariate của dự án.
     """
     mn = fixed_spec["model_name"]
     names = fixed_spec["names"]
     cov_model = fixed_spec["cov_model"]
     ref_meds = fixed_spec.get("ref_medians", {})
+    cat_info = fixed_spec.get("cat_info", {})
     err_mode = fixed_spec.get("error_model", "combined")
     mlx_err = {
         "constant": "constant(a)",
@@ -2831,8 +2837,26 @@ def generate_monolix_fixed_mlxtran(fixed_spec, ext_csv_filename="external_data.c
     }
     lib_file = lib_map.get(mn, "lib:infusion_1cpt_VCl.txt")
 
-    req_covs = sorted({c for clist in cov_model.values() for c in clist})
-    header_cols = ["ID", "TIME", "AMT", "TINF", "DV", "EVID"] + req_covs
+    dummy_map = {}  # tên dummy -> (biến cha, mức)
+    for parent, ci in cat_info.items():
+        for dn, lvl in ci.get("dummies", []):
+            dummy_map[dn] = (parent, str(lvl))
+
+    # Phân loại covariate dùng trong mô hình: liên tục (cột cùng tên) / phân loại (cột cha)
+    cont_used, cat_used = [], []
+    for clist in cov_model.values():
+        for nm in clist:
+            if nm in dummy_map:
+                parent = dummy_map[nm][0]
+            else:
+                parent = nm
+            if parent in cat_info:
+                if parent not in cat_used:
+                    cat_used.append(parent)
+            elif nm not in cont_used:
+                cont_used.append(nm)
+
+    header_cols = ["ID", "TIME", "AMT", "TINF", "DV", "EVID"] + cont_used + cat_used
     content_lines = [
         "ID = {use=identifier}",
         "TIME = {use=time}",
@@ -2841,17 +2865,22 @@ def generate_monolix_fixed_mlxtran(fixed_spec, ext_csv_filename="external_data.c
         "DV = {use=observation, name=DV, type=continuous}",
         "EVID = {use=eventidentifier}",
     ]
-    cov_eq_lines = []
+    for c in cont_used:
+        content_lines.append(f"{c} = {{use=covariate, type=continuous}}")
+    for c in cat_used:
+        content_lines.append(f"{c} = {{use=covariate, type=categorical}}")
+
     cov_block = ""
-    for c in req_covs:
-        ctype = fixed_spec.get("cov_types", {}).get(c, "continuous" if c in ref_meds else "categorical")
-        content_lines.append(f"{c} = {{use=covariate, type={ctype}}}")
-        if ctype == "continuous" and c in ref_meds:
-            cov_eq_lines.append(f"t{c} = log({c}/{ref_meds[c]:.6f})")
-    if req_covs:
-        cov_block = "[COVARIATE]\ninput = {" + ", ".join(req_covs) + "}\n"
-        if cov_eq_lines:
-            cov_block += "\nEQUATION:\n" + "\n".join(cov_eq_lines) + "\n"
+    if cont_used or cat_used:
+        cov_block = "[COVARIATE]\ninput = {" + ", ".join(cont_used + cat_used) + "}\n\n"
+        for c in cat_used:
+            lv = list(cat_info[c]["levels"])
+            ref = str(cat_info[c]["ref"])
+            ordered = [ref] + [l for l in lv if l != ref]
+            cov_block += f"{c} = {{type=categorical, categories={{{', '.join(ordered)}}}}}\n"
+        eq = [f"t{c} = log({c}/{ref_meds[c]:.6f})" for c in cont_used if c in ref_meds]
+        if eq:
+            cov_block += "\nEQUATION:\n" + "\n".join(eq) + "\n"
 
     ind_inputs, ind_defs, param_lines = [], [], []
     for j, p in enumerate(names):
@@ -2862,21 +2891,52 @@ def generate_monolix_fixed_mlxtran(fixed_spec, ext_csv_filename="external_data.c
         ind_inputs.extend([f"{mlx_p}_pop", f"omega_{mlx_p}"])
         param_lines.append(f"{mlx_p}_pop = {{value={th_val:.6f}, method=FIXED}}")
         param_lines.append(f"omega_{mlx_p} = {{value={om_val:.6f}, method=FIXED}}")
-        p_covs = cov_model.get(p, [])
-        if p_covs:
-            c_names, b_names = [], []
-            for k, c in enumerate(p_covs):
-                tc = f"t{c}" if c in ref_meds else c
+
+        cov_terms, coef_terms = [], []
+        cat_coefs = {}  # parent -> {level: beta_name}
+        for k, nm in enumerate(cov_model.get(p, [])):
+            bval = float(b_vec[1 + k])
+            if nm in dummy_map:
+                parent, lvl = dummy_map[nm]
+                bn = f"beta_{mlx_p}_{parent}_{lvl}"
+                cat_coefs.setdefault(parent, {})[lvl] = bn
+            elif nm in cat_info:  # nhị phân 0/1 (không dummy)
+                ref = str(cat_info[nm]["ref"])
+                other = [l for l in cat_info[nm]["levels"] if l != ref]
+                lvl = other[0] if other else "1"
+                bn = f"beta_{mlx_p}_{nm}_{lvl}"
+                cat_coefs.setdefault(nm, {})[lvl] = bn
+            else:
+                tc = f"t{nm}" if nm in ref_meds else nm
                 bn = f"beta_{mlx_p}_{tc}"
-                c_names.append(tc)
-                b_names.append(bn)
-                ind_inputs.extend([tc, bn])
-                param_lines.append(f"{bn} = {{value={float(b_vec[1 + k]):.6f}, method=FIXED}}")
-            c_str = "{" + ", ".join(c_names) + "}" if len(c_names) > 1 else c_names[0]
-            b_str = "{" + ", ".join(b_names) + "}" if len(b_names) > 1 else b_names[0]
+                cov_terms.append(tc)
+                coef_terms.append(bn)
+                if tc not in ind_inputs:
+                    ind_inputs.append(tc)
+            ind_inputs.append(bn)
+            param_lines.append(f"{bn} = {{value={bval:.6f}, method=FIXED}}")
+        for parent, lv_map in cat_coefs.items():
+            ref = str(cat_info[parent]["ref"])
+            ordered = [ref] + [l for l in cat_info[parent]["levels"] if l != ref]
+            coefs = ["0" if l == ref else lv_map.get(l, "0") for l in ordered]  # K hệ số (nhóm tham chiếu = 0) trong ngoặc nhọn trong
+            cov_terms.append(parent)
+            coef_terms.append("{" + ", ".join(coefs) + "}")
+            if parent not in ind_inputs:
+                ind_inputs.append(parent)
+
+        if cov_terms:
+            c_str = "{" + ", ".join(cov_terms) + "}" if len(cov_terms) > 1 else cov_terms[0]
+            b_str = "{" + ", ".join(coef_terms) + "}" if len(coef_terms) > 1 or coef_terms[0].startswith("{") else coef_terms[0]
             ind_defs.append(f"{mlx_p} = {{distribution=logNormal, typical={mlx_p}_pop, covariate={c_str}, coefficient={b_str}, sd=omega_{mlx_p}}}")
         else:
             ind_defs.append(f"{mlx_p} = {{distribution=logNormal, typical={mlx_p}_pop, sd=omega_{mlx_p}}}")
+
+    ind_cat_decl = []
+    for c in cat_used:
+        ref = str(cat_info[c]["ref"])
+        ordered = [ref] + [l for l in cat_info[c]["levels"] if l != ref]
+        if c in ind_inputs:
+            ind_cat_decl.append(f"{c} = {{type=categorical, categories={{{', '.join(ordered)}}}}}")
 
     fa, fb = err_free(err_mode)
     err_inputs = []
@@ -2902,6 +2962,7 @@ header = {{{", ".join(header_cols)}}}
 {cov_block}
 [INDIVIDUAL]
 input = {{{", ".join(ind_inputs)}}}
+{chr(10).join(ind_cat_decl)}
 
 DEFINITION:
 {chr(10).join(ind_defs)}

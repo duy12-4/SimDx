@@ -19,6 +19,7 @@ from scipy.stats import chi2, linregress, norm
 
 import pk_core as pk
 import data_io
+import ext_wizard
 from monolix_library import MONOLIX_LIBRARY
 import monolix_engine as me
 
@@ -2137,7 +2138,7 @@ def reset_entire_session():
             os.remove(SESSION_CACHE_FILE)
         except Exception:
             pass
-    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "saem_history", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag", "ext_val_data", "ext_val_data_name", "ext_val_res", "ext_val_history"]:
+    for k in ["clinical_data", "loaded_data_name", "tinf_val", "saved_models_res", "res", "saem_history", "vpc", "model_confirmed_for", "boot_df", "auto_estimated_flag", "ext_val_data", "ext_val_data_name", "ext_val_res", "ext_val_history", "ext_project", "ext_wizard_step", "ext_last_upload_sig"]:
         st.session_state.pop(k, None)
     st.session_state["pending_nav_step"] = "1. Data"
 
@@ -3037,9 +3038,9 @@ output = {{Cc}}
         else:
             render_poppk_equations_tab(res, clinical_data)
 
-    # ── MÀN HÌNH 8: EXTERNAL VALIDATION (THẨM ĐỊNH NGOẠI CHUẨN MONOLIX) ──
+    # ── MÀN HÌNH 8: EXTERNAL VALIDATION (WIZARD 7 BƯỚC CHUẨN MONOLIX) ──
     elif current_tab == "8. External Validation (Thẩm định ngoại)":
-        render_external_validation_tab(res, clinical_data)
+        ext_wizard.render_external_validation_wizard(res, clinical_data, gof_figure, residuals_qq_figure, vpc_figure)
 
 
 def _ext_pe_boxplot(ev):

@@ -305,25 +305,79 @@ def test_miao_gel_gastwirth_symmetry_test():
     assert z_bad > 3.0 and p_bad < 0.005
 
 
-def test_tab8_monolix_workflow_ui_end_to_end():
-    """Kiểm chứng giao diện Tab 8 theo đúng workflow Monolix (Scenario -> Run -> 6 sub-tabs)."""
-    from streamlit.testing.v1 import AppTest
+def test_ext_project_wizard_gates_and_spec():
+    """Kiểm chứng đầy đủ các gate (khóa bước) và build_spec của ext_project.py."""
+    import ext_project as ep
     xlsx = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Dataset_chính_thức.xlsx")
     if not os.path.exists(xlsx):
         pytest.skip("Dataset_chính_thức.xlsx not present")
     full = data_io.load_dataset(xlsx, tinf=1.0, enforce_g4=True)
+    ext_sub = data_io.subset_dataset_by_ids(full, full["ids"][-10:])
+
+    # 1. Chưa nạp data -> bị khóa ở bước 1
+    proj = ep.blank_project("1-Compartment IV infusion (multi-dose)")
+    proj["data"] = None
+    assert ep.reachable_step(proj) == 1
+
+    # 2. Nạp data -> mở tới bước 7
+    proj["data"] = ext_sub
+    proj["col_roles"] = ep.data_cov_types(ext_sub)
+    proj["cov_defs"] = ep.default_cov_defs(ext_sub, train_refs={"CLCr_CG": 80.0})
+    assert ep.reachable_step(proj) == 7
+
+    # 3. Đặt covariate đang dùng trong ma trận thành ignore -> bị chặn ở bước 2
+    proj["matrix"] = {"CL~CLCr_CG", "CL~Sepsis"}
+    proj["beta"] = {"CL~CLCr_CG": 0.75, "CL~Sepsis": -0.2}
+    proj["col_roles"]["CLCr_CG"] = "ignore"
+    assert ep.reachable_step(proj) == 2
+
+    # 4. Khôi phục vai trò -> build_spec chuẩn cả continuous & categorical
+    proj["col_roles"]["CLCr_CG"] = "continuous"
+    assert ep.reachable_step(proj) == 7
+    spec = ep.build_spec(proj)
+    assert spec["cov_model"]["CL"] == ["CLCr_CG", "Sepsis"]
+    assert np.isclose(spec["ref_medians"]["CLCr_CG"], 80.0)
+    assert "Sepsis" in spec["cat_info"]
+    mlx_txt = pk.generate_monolix_fixed_mlxtran(spec)
+    assert "Sepsis = {type=categorical" in mlx_txt
+    assert "method=FIXED" in mlx_txt
+
+
+def test_tab8_monolix_workflow_ui_end_to_end():
+    """Kiểm chứng giao diện Tab 8 đi qua đủ 7 bước Wizard Monolix (Data -> Roles -> Model -> Cov -> Ind -> Fixed -> Run)."""
+    from streamlit.testing.v1 import AppTest
+    import ext_project as ep
+    xlsx = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Dataset_chính_thức.xlsx")
+    if not os.path.exists(xlsx):
+        pytest.skip("Dataset_chính_thức.xlsx not present")
+    full = data_io.load_dataset(xlsx, tinf=1.0, enforce_g4=True)
+    ext_sub = data_io.subset_dataset_by_ids(full, full["ids"][-8:])
 
     at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py"), default_timeout=60)
     at.run()
     at.session_state["authenticated"] = True
     at.session_state["clinical_data"] = full
-    at.session_state["ext_val_data"] = data_io.subset_dataset_by_ids(full, full["ids"][-8:])
-    at.session_state["ext_val_data_name"] = "Hold-out 8 BN"
     at.session_state["nav_step"] = "8. External Validation (Thẩm định ngoại)"
     at.session_state["sidebar_nav_radio"] = "8. External Validation (Thẩm định ngoại)"
     at.run()
-    assert len(at.exception) == 0, f"Tab 8 initial render exceptions: {at.exception}"
+    assert len(at.exception) == 0, f"Tab 8 Step 1 exceptions: {at.exception}"
 
+    # Gắn tập ngoại vào project và đi tuần tự qua từng bước 1 -> 7
+    proj = at.session_state["ext_project"]
+    proj["data"] = ext_sub
+    proj["data_name"] = "Hold-out 8 BN"
+    proj["col_roles"] = ep.data_cov_types(ext_sub)
+    proj["cov_defs"] = ep.default_cov_defs(ext_sub, train_refs={"CLCr_CG": 80.0})
+    proj["matrix"] = {"CL~CLCr_CG"}
+    proj["beta"] = {"CL~CLCr_CG": 0.75}
+    at.session_state["ext_project"] = proj
+
+    for step in range(2, 8):
+        at.session_state["ext_wizard_step"] = step
+        at.run()
+        assert len(at.exception) == 0, f"Tab 8 Step {step} exceptions: {at.exception}"
+
+    # Chạy Scenario ở Bước 7
     at.select_slider(key="ext_k_npde").set_value(200)
     at.select_slider(key="ext_n_vpc").set_value(100)
     at.select_slider(key="ext_n_is").set_value(500)
@@ -332,4 +386,5 @@ def test_tab8_monolix_workflow_ui_end_to_end():
     assert len(at.exception) == 0, f"Tab 8 Run Scenario exceptions: {at.exception}"
     assert "ext_val_res" in at.session_state
     assert "monolix_tests" in at.session_state["ext_val_res"]
+    assert "monolix_csv" in at.session_state["ext_val_res"]
 
