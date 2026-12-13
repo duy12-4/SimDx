@@ -281,3 +281,55 @@ def test_holdout_split_clinical_dataset_end_to_end():
     assert ev["metrics_pred"]["n"] == ext_sub["nobs"]
     assert np.isfinite(ev["ic_ext"]["m2ll"])
     assert len(ev["ebe_table"]) == 15
+    assert len(ev["individual_ll"]) == 15
+    assert np.isclose(ev["individual_ll"]["-2LL_i (IS)"].sum(), ev["ic_ext"]["m2ll"], atol=1e-2)
+    assert ev["ic_ext"]["ofv"] == ev["ic_ext"]["aic"] == ev["ic_ext"]["bic"]
+    assert "PRED_medianCOV" in ev["diag"]["table"].columns
+    assert "IPRED_mean" in ev["diag"]["table"].columns
+    assert "IWRES_mean" in ev["diag"]["table"].columns
+    assert "method=FIXED" in ev["mlxtran_fixed"]
+    assert len(ev["shrinkage_table"]) == 2
+    assert len(ev["monolix_tests"]["residuals_symmetry"]) == 3
+    assert len(ev["monolix_tests"]["re_cov_correlation"]) > 0
+
+
+def test_miao_gel_gastwirth_symmetry_test():
+    """Kiểm chứng kiểm định đối xứng Miao-Gel-Gastwirth (chuẩn Monolix symmetryResiduals.txt)."""
+    rng = np.random.default_rng(101)
+    sym_data = rng.standard_normal(400)
+    z_ok, p_ok = pk.miao_gel_gastwirth_symmetry_test(sym_data)
+    assert p_ok > 0.05
+
+    skew_data = rng.exponential(scale=1.0, size=400)
+    z_bad, p_bad = pk.miao_gel_gastwirth_symmetry_test(skew_data)
+    assert z_bad > 3.0 and p_bad < 0.005
+
+
+def test_tab8_monolix_workflow_ui_end_to_end():
+    """Kiểm chứng giao diện Tab 8 theo đúng workflow Monolix (Scenario -> Run -> 6 sub-tabs)."""
+    from streamlit.testing.v1 import AppTest
+    xlsx = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Dataset_chính_thức.xlsx")
+    if not os.path.exists(xlsx):
+        pytest.skip("Dataset_chính_thức.xlsx not present")
+    full = data_io.load_dataset(xlsx, tinf=1.0, enforce_g4=True)
+
+    at = AppTest.from_file(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py"), default_timeout=60)
+    at.run()
+    at.session_state["authenticated"] = True
+    at.session_state["clinical_data"] = full
+    at.session_state["ext_val_data"] = data_io.subset_dataset_by_ids(full, full["ids"][-8:])
+    at.session_state["ext_val_data_name"] = "Hold-out 8 BN"
+    at.session_state["nav_step"] = "8. External Validation (Thẩm định ngoại)"
+    at.session_state["sidebar_nav_radio"] = "8. External Validation (Thẩm định ngoại)"
+    at.run()
+    assert len(at.exception) == 0, f"Tab 8 initial render exceptions: {at.exception}"
+
+    at.select_slider(key="ext_k_npde").set_value(200)
+    at.select_slider(key="ext_n_vpc").set_value(100)
+    at.select_slider(key="ext_n_is").set_value(500)
+    at.checkbox(key="ext_run_mcmc").set_value(False)
+    at.button(key="btn_run_ext_val").click().run()
+    assert len(at.exception) == 0, f"Tab 8 Run Scenario exceptions: {at.exception}"
+    assert "ext_val_res" in at.session_state
+    assert "monolix_tests" in at.session_state["ext_val_res"]
+

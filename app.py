@@ -3327,9 +3327,21 @@ def render_external_validation_tab(res, clinical_data=None):
         c_s3.metric("Tổng số mẫu nồng độ (nobs)", f"{ext_data_loaded['nobs']}")
         c_s4.metric("BN đủ điều kiện Sequential TDM (≥2 mẫu)", f"{n_ge2} / {ext_data_loaded['N']}")
 
-    # ── BƯỚC 3: CẤU HÌNH & CHẠY THẨM ĐỊNH NGOẠI ──
-    header("Bước 3: Chạy Thẩm định Ngoại (Run External Validation)")
-    with st.expander("Cấu hình thuật toán Mô phỏng & Bayesian (Monolix Settings)", expanded=False):
+    # ── BƯỚC 3: MONOLIX SCENARIO & TASKS (KỊCH BẢN THẨM ĐỊNH NGOẠI CHUẨN MONOLIX) ──
+    header("Bước 3: Monolix Scenario & Tasks (Kịch bản Chạy Thẩm định Ngoại)")
+    st.caption(
+        "Chọn đúng các tác vụ (Tasks) cần chạy theo trình tự Monolix 2024R1 — "
+        "tác vụ Population parameters luôn ở trạng thái FIXED (0 vòng SAEM)."
+    )
+    c_t1, c_t2, c_t3 = st.columns(3)
+    c_t1.checkbox("1. Population parameters (FIXED — Locked)", value=True, disabled=True, key="ext_task_pop_fixed")
+    task_ebe = c_t1.checkbox("2. EBEs (Conditional mode / MAP)", value=True, key="ext_task_ebe")
+    task_cond = c_t2.checkbox("3. Conditional distribution (MCMC)", value=True, key="ext_run_mcmc")
+    task_ll = c_t2.checkbox("4. Log-likelihood (IS: OFV & individualLL)", value=True, key="ext_task_ll")
+    task_vpc = c_t3.checkbox("5. Plots & Tests (GOF, NPDE, VPC, Tests/)", value=True, key="ext_task_vpc")
+    task_seq = c_t3.checkbox("6. Sequential Bayesian TDM (Out-of-Sample)", value=True, key="ext_task_seq")
+
+    with st.expander("Cấu hình chi tiết thuật toán Mô phỏng & Bayesian (Monolix Task Settings)", expanded=False):
         c_o1, c_o2, c_o3, c_o4 = st.columns(4)
         ext_k_npde = c_o1.select_slider("Số mô phỏng NPDE (K)", options=[200, 500, 1000, 2000], value=1000, key="ext_k_npde")
         ext_n_vpc = c_o2.select_slider("Số mô phỏng VPC (n_rep)", options=[100, 200, 300, 500, 1000], value=300, key="ext_n_vpc")
@@ -3340,22 +3352,21 @@ def render_external_validation_tab(res, clinical_data=None):
             format_func=lambda x: "Tuần tự (1..k → k+1)" if x == "sequential" else "Mẫu đầu tiên (1 → tương lai)",
             key="ext_seq_mode",
         )
-        c_o5, c_o6, c_o7 = st.columns(3)
+        c_o5, c_o6 = st.columns(2)
         ext_vpc_pi_lbl = c_o5.selectbox("Phân vị VPC", ["10 / 50 / 90% (Chuẩn Monolix)", "5 / 50 / 95%"], key="ext_vpc_pi")
         ext_vpc_pcorr = c_o6.checkbox("Prediction-corrected VPC (pcVPC)", value=False, key="ext_vpc_pcorr")
-        ext_run_mcmc = c_o7.checkbox("Chạy MCMC Conditional Distribution", value=True, key="ext_run_mcmc")
 
     ext_vpc_pi = (10, 50, 90) if "10" in ext_vpc_pi_lbl else (5, 50, 95)
 
     can_run = (fixed_spec is not None) and (ext_data_loaded is not None)
     if st.button(
-        "Chạy Thẩm định Ngoại (Run External Validation — Fixed Parameters)",
+        "Run Scenario — Chạy Thẩm định Ngoại Chuẩn Monolix (FIXED Parameters)",
         type="primary",
         disabled=not can_run,
         use_container_width=True,
         key="btn_run_ext_val",
     ):
-        with st.spinner("Đang chạy MAP/EBE, MCMC Conditional Distribution, Sequential Bayesian, NPDE (Cholesky) và External VPC..."):
+        with st.spinner("Đang thực thi kịch bản Monolix: FIXED → EBEs → Conditional Distribution → Log-Likelihood (IS) → Tests/ & VPC..."):
             try:
                 ev_out = pk.run_external_validation(
                     ext_data_loaded,
@@ -3363,21 +3374,28 @@ def render_external_validation_tab(res, clinical_data=None):
                     K_npde=int(ext_k_npde),
                     n_vpc=int(ext_n_vpc),
                     n_is=int(ext_n_is),
-                    run_mcmc=bool(ext_run_mcmc),
-                    run_seq_bayes=True,
+                    run_mcmc=bool(task_cond),
+                    run_seq_bayes=bool(task_seq),
                     seq_mode=ext_seq_mode,
                     vpc_pi=ext_vpc_pi,
                     vpc_pcorr=bool(ext_vpc_pcorr),
                     seed=42,
+                    tasks={
+                        "ebe": bool(task_ebe),
+                        "cond_dist": bool(task_cond),
+                        "ll": bool(task_ll),
+                        "diagnostics": bool(task_vpc),
+                        "vpc": bool(task_vpc),
+                        "seq_bayes": bool(task_seq),
+                    },
                 )
                 st.session_state["ext_val_res"] = ev_out
                 hist = list(st.session_state.get("ext_val_history", []))
-                # Update or append comparison summary
                 entry = {
                     "Mô hình": fixed_spec["label"],
                     "Tập ngoại": st.session_state.get("ext_val_data_name", "External"),
                     "N / nobs": f"{ext_data_loaded['N']} / {ext_data_loaded['nobs']}",
-                    "External -2LL": round(ev_out["ic_ext"]["m2ll"], 2),
+                    "External -2LL": round(ev_out["ic_ext"]["m2ll"], 2) if np.isfinite(ev_out["ic_ext"]["m2ll"]) else np.nan,
                     "MDPE PRED (%)": round(ev_out["metrics_pred"]["mdpe"], 2),
                     "MDAPE PRED (%)": round(ev_out["metrics_pred"]["mdape"], 2),
                     "F20 PRED (%)": round(ev_out["metrics_pred"]["f20"], 1),
@@ -3390,11 +3408,11 @@ def render_external_validation_tab(res, clinical_data=None):
                 hist = [h for h in hist if not (h["Mô hình"] == entry["Mô hình"] and h["Tập ngoại"] == entry["Tập ngoại"])]
                 hist.append(entry)
                 st.session_state["ext_val_history"] = hist
-                st.success("Hoàn tất Thẩm định Ngoại chuẩn Monolix!")
+                st.success("Hoàn tất kịch bản Thẩm định Ngoại chuẩn Monolix 2024R1!")
             except Exception as e:
                 st.error(f"Lỗi trong quá trình Thẩm định Ngoại: {e}")
 
-    # ── BƯỚC 4: HIỂN THỊ KẾT QUẢ THẨM ĐỊNH NGOẠI ──
+    # ── BƯỚC 4: HIỂN THỊ KẾT QUẢ CHUẨN MONOLIX (RESULTS, TESTS, PLOTS, EXPORT) ──
     ev = st.session_state.get("ext_val_res", None)
     if ev is None:
         return
@@ -3405,7 +3423,12 @@ def render_external_validation_tab(res, clinical_data=None):
 
     st.markdown("---")
     c_k1, c_k2, c_k3, c_k4, c_k5 = st.columns(5)
-    c_k1.metric("External -2LL (IS)", f"{ev['ic_ext']['m2ll']:.2f}", f"± {ev['ic_ext']['mc_se']:.2f} MC SE")
+    m2ll_v = ev["ic_ext"]["m2ll"]
+    c_k1.metric(
+        "External OFV (-2LL)",
+        f"{m2ll_v:.2f}" if np.isfinite(m2ll_v) else "—",
+        f"± {ev['ic_ext']['mc_se']:.2f} MC SE" if np.isfinite(ev["ic_ext"]["mc_se"]) else "Skipped",
+    )
     c_k2.metric("MDPE A Priori", f"{ev['metrics_pred']['mdpe']:+.2f}%", "Đạt (≤±20%)" if abs(ev["metrics_pred"]["mdpe"]) <= 20 else "Vượt ngưỡng")
     c_k3.metric("MDAPE A Priori", f"{ev['metrics_pred']['mdape']:.2f}%", "Đạt (≤30%)" if ev["metrics_pred"]["mdape"] <= 30 else "Vượt ngưỡng")
     c_k4.metric("NPDE Global p", f"{ev['npde_tests']['p_global']:.4f}" if np.isfinite(ev["npde_tests"]["p_global"]) else "N/A",
@@ -3413,16 +3436,17 @@ def render_external_validation_tab(res, clinical_data=None):
     c_k5.metric("MAP max |∇L|", f"{ev['max_grad_norm']:.2e}",
                 f"MCMC acc: {ev['mcmc_accept_rate']*100:.0f}%" if np.isfinite(ev["mcmc_accept_rate"]) else "Laplace only")
 
-    t_m1, t_m2, t_m3, t_m4, t_m5 = st.tabs([
-        "1. Prediction Metrics (3 Tầng)",
-        "2. External GOF & NPDE",
-        "3. External VPC / pcVPC",
-        "4. Individual External Fits & Export",
-        "5. So sánh Mô hình trên Tập Ngoại",
+    t_m1, t_m2, t_m3, t_m4, t_m5, t_m6 = st.tabs([
+        "1. Results: Predictions (3 Tầng)",
+        "2. Results: Log-Likelihood & Shrinkage",
+        "3. Results: Monolix Tests/",
+        "4. Plots: GOF, Residuals & VPC",
+        "5. Plots: Individual Fits & Export",
+        "6. Model Comparison",
     ])
 
     with t_m1:
-        st.markdown("#### Bảng Tổng hợp Hiệu năng Dự đoán 3 Tầng (Sheiner & Beal 1981)")
+        st.markdown("#### Bảng Tổng hợp Hiệu năng Dự đoán 3 Tầng (Sheiner & Beal 1981 + Monolix Mode/Mean)")
         def _fmt_row(tier_name, m):
             if m["n"] == 0:
                 return {"Tầng Đánh giá": tier_name, "n": 0, "MDPE (95% CI) %": "—", "MDAPE (95% CI) %": "—",
@@ -3440,9 +3464,10 @@ def render_external_validation_tab(res, clinical_data=None):
                 "Ngưỡng Lâm sàng": "Đạt ✓" if m["clinical_pass"] else "Chưa đạt",
             }
         tier_rows = [
-            _fmt_row("Tầng 1 — A Priori (PRED, η=0)", ev["metrics_pred"]),
+            _fmt_row("Tầng 1 — A Priori (popPred, η=0)", ev["metrics_pred"]),
             _fmt_row("Tầng 2a — Sequential Bayesian (BPRED, Out-of-Sample)", ev["metrics_bpred"]),
-            _fmt_row("Tầng 2b — Full-profile EBE (IPRED, All Samples)", ev["metrics_ipred"]),
+            _fmt_row("Tầng 2b — Conditional Mode / EBE (indivPred_mode)", ev["metrics_ipred"]),
+            _fmt_row("Tầng 2c — Conditional Mean / MCMC (indivPred_mean)", ev.get("metrics_ipred_mean", ev["metrics_ipred"])),
         ]
         st.dataframe(pd.DataFrame(tier_rows), hide_index=True, width="stretch")
         st.caption(
@@ -3452,39 +3477,126 @@ def render_external_validation_tab(res, clinical_data=None):
         st.plotly_chart(_ext_pe_boxplot(ev), width="stretch")
 
     with t_m2:
-        st.markdown("#### Biểu đồ Goodness-of-Fit (GOF) trên Tập Ngoại")
-        st.plotly_chart(gof_figure(ev["diag"]), width="stretch")
-
-        st.markdown("#### Kiểm định Thống kê NPDE Chuẩn Comets–Brendel (2006/2008)")
-        nt = ev["npde_tests"]
-        c_n1, c_n2 = st.columns([1.2, 1.3])
-        with c_n1:
-            npde_tbl = pd.DataFrame([
-                {"Kiểm định (Test)": "Mean = 0 (Wilcoxon signed-rank)", "Giá trị thống kê": f"W = {nt['stat_wilcoxon']:.2f} (mean = {nt['mean']:+.3f} ± {nt['se_mean']:.3f})", "p-value": f"{nt['p_mean']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_mean"] >= 0.05 else "Bác bỏ ✗"},
-                {"Kiểm định (Test)": "Variance = 1 (Fisher χ² test)", "Giá trị thống kê": f"χ² = {nt['stat_fisher']:.2f} (var = {nt['variance']:.3f}, sd = {nt['sd']:.3f})", "p-value": f"{nt['p_var']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_var"] >= 0.05 else "Bác bỏ ✗"},
-                {"Kiểm định (Test)": f"Normality ({nt['normality_test']})", "Giá trị thống kê": f"Stat = {nt['stat_normality']:.4f} (skew={nt['skewness']:+.2f}, kurt={nt['kurtosis']:+.2f})", "p-value": f"{nt['p_dist']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_dist"] >= 0.05 else "Bác bỏ ✗"},
-                {"Kiểm định (Test)": "Global Adjusted p-value (Bonferroni ×3)", "Giá trị thống kê": f"n = {nt['n']} quan sát ngoại", "p-value": f"{nt['p_global']:.4f}", "Kết luận (α=0.05)": "Đạt N(0,1) ✓" if nt["pass_global"] else "Lệch N(0,1) ✗"},
+        st.markdown("#### External Log-Likelihood (Monolix `LogLikelihood/logLikelihood.txt`)")
+        ic_e = ev["ic_ext"]
+        if np.isfinite(ic_e["m2ll"]):
+            ll_df = pd.DataFrame([
+                {"Criteria": "OFV (-2LL)", "Importance Sampling": f"{ic_e['ofv']:.4f}", "Ghi chú": "Hàm mục tiêu ngoài mẫu (nhỏ hơn = khớp tập ngoại tốt hơn)"},
+                {"Criteria": "AIC", "Importance Sampling": f"{ic_e['aic']:.4f}", "Ghi chú": "Bằng OFV vì 0 tham số được ước lượng (toàn bộ FIXED)"},
+                {"Criteria": "BIC / BICc", "Importance Sampling": f"{ic_e['bic']:.4f}", "Ghi chú": "Bằng OFV (chuẩn Monolix khi method=FIXED)"},
+                {"Criteria": "Monte Carlo SE", "Importance Sampling": f"{ic_e['mc_se']:.4f}", "Ghi chú": "Sai số chuẩn Importance Sampling"},
+                {"Criteria": "-2LL / observation", "Importance Sampling": f"{ic_e['m2ll_per_obs']:.4f}", "Ghi chú": "Chuẩn hóa theo số điểm quan sát ngoại"},
             ])
-            st.dataframe(npde_tbl, hide_index=True, width="stretch")
-        with c_n2:
-            st.plotly_chart(_ext_npde_hist_figure(ev["diag"]["table"]["NPDE"].values), width="stretch")
+            st.dataframe(ll_df, hide_index=True, width="stretch")
 
-        st.plotly_chart(residuals_qq_figure(ev["diag"]), width="stretch")
+            if len(ev.get("individual_ll", [])) > 0:
+                st.markdown("#### Đóng góp `-2LL` theo từng Bệnh nhân Ngoại (Monolix `individualLL.txt`)")
+                ill_df = ev["individual_ll"].sort_values("-2LL_i (IS)", ascending=False)
+                fig_ill = go.Figure(data=[go.Bar(
+                    x=ill_df["ID"].astype(str), y=ill_df["-2LL_i (IS)"],
+                    marker_color="#1565c0", text=ill_df["-2LL_i (IS)"].round(1), textposition="outside",
+                )])
+                fig_ill.update_layout(
+                    title="Individual Likelihood Contribution (-2LL_i) trên Tập Ngoại (Giảm dần)",
+                    xaxis_title="External Subject ID", yaxis_title="-2LL_i (Importance Sampling)",
+                    height=340, template="plotly_white",
+                )
+                st.plotly_chart(fig_ill, width="stretch")
+                with st.expander("Xem bảng chi tiết individualLL.txt", expanded=False):
+                    st.dataframe(ill_df, hide_index=True, width="stretch")
+        else:
+            st.info("Tác vụ Log-likelihood đã bị tắt trong Scenario.")
+
+        st.markdown("#### External Shrinkage — 3 Loại Chuẩn Monolix (`IndividualParameters/shrinkage.txt`)")
+        if "shrinkage_table" in ev and len(ev["shrinkage_table"]) > 0:
+            st.dataframe(ev["shrinkage_table"], hide_index=True, width="stretch")
+            st.caption("Công thức chuẩn Monolix: Shrinkage = [1 − SD(η̂) / ω] × 100%. Shrinkage âm xảy ra khi biến thiên thực tế của tập ngoại lớn hơn ω của mô hình gốc.")
 
     with t_m3:
-        st.markdown("#### External Visual Predictive Check (VPC / pcVPC)")
-        vs = ev["vpc_summary"]
-        c_v1, c_v2, c_v3 = st.columns(3)
-        c_v1.metric("Số bin thời gian", f"{vs['n_bins']}")
-        c_v2.metric("Tỷ lệ phân vị nằm trong CI 90%", f"{vs['pct_bins_in_ci']:.1f}%" if np.isfinite(vs["pct_bins_in_ci"]) else "N/A")
-        c_v3.metric(
-            "Quan sát ngoài khoảng dự đoán (PI)",
-            f"{vs['pct_obs_outside_pi']:.1f}%" if np.isfinite(vs["pct_obs_outside_pi"]) else "N/A",
-            f"Lý tưởng ≈ {vs['target_outside_pct']:.0f}%",
-        )
-        st.plotly_chart(vpc_figure(ev["vpc"], None), width="stretch")
+        st.markdown("#### 1. Kiểm định NPDE Chuẩn Comets–Brendel (2006/2008)")
+        nt = ev["npde_tests"]
+        npde_tbl = pd.DataFrame([
+            {"Kiểm định (Test)": "Mean = 0 (Wilcoxon signed-rank)", "Giá trị thống kê": f"W = {nt['stat_wilcoxon']:.2f} (mean = {nt['mean']:+.3f} ± {nt['se_mean']:.3f})", "p-value": f"{nt['p_mean']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_mean"] >= 0.05 else "Bác bỏ ✗"},
+            {"Kiểm định (Test)": "Variance = 1 (Fisher χ² test)", "Giá trị thống kê": f"χ² = {nt['stat_fisher']:.2f} (var = {nt['variance']:.3f}, sd = {nt['sd']:.3f})", "p-value": f"{nt['p_var']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_var"] >= 0.05 else "Bác bỏ ✗"},
+            {"Kiểm định (Test)": f"Normality ({nt['normality_test']})", "Giá trị thống kê": f"Stat = {nt['stat_normality']:.4f} (skew={nt['skewness']:+.2f}, kurt={nt['kurtosis']:+.2f})", "p-value": f"{nt['p_dist']:.4f}", "Kết luận (α=0.05)": "Đạt ✓" if nt["p_dist"] >= 0.05 else "Bác bỏ ✗"},
+            {"Kiểm định (Test)": "Global Adjusted p-value (Bonferroni ×3)", "Giá trị thống kê": f"n = {nt['n']} quan sát ngoại", "p-value": f"{nt['p_global']:.4f}", "Kết luận (α=0.05)": "Đạt N(0,1) ✓" if nt["pass_global"] else "Lệch N(0,1) ✗"},
+        ])
+        st.dataframe(npde_tbl, hide_index=True, width="stretch")
+
+        mt = ev.get("monolix_tests", {})
+        c_mt1, c_mt2 = st.columns(2)
+        with c_mt1:
+            st.markdown("#### 2. Residuals Normality (`normalityResiduals.txt`)")
+            if len(mt.get("residuals_normality", [])) > 0:
+                df_rn = mt["residuals_normality"].copy()
+                df_rn["p-value"] = df_rn["p-value"].map(lambda x: f"{x:.4g}")
+                st.dataframe(df_rn, hide_index=True, width="stretch")
+        with c_mt2:
+            st.markdown("#### 3. Residuals Symmetry (`symmetryResiduals.txt`)")
+            if len(mt.get("residuals_symmetry", [])) > 0:
+                df_rs = mt["residuals_symmetry"].copy()
+                df_rs["p-value"] = df_rs["p-value"].map(lambda x: f"{x:.4g}")
+                st.dataframe(df_rs, hide_index=True, width="stretch")
+
+        c_mt3, c_mt4 = st.columns(2)
+        with c_mt3:
+            st.markdown("#### 4. Random Effects Normality (`normalityRandomEffects.txt`)")
+            if len(mt.get("re_normality", [])) > 0:
+                df_ren = mt["re_normality"].copy()
+                df_ren["p-value"] = df_ren["p-value"].map(lambda x: f"{x:.4g}")
+                st.dataframe(df_ren, hide_index=True, width="stretch")
+        with c_mt4:
+            st.markdown("#### 5. Random Effects Correlation (`correlationRandomEffects.txt`)")
+            if len(mt.get("re_correlation", [])) > 0:
+                df_rec = mt["re_correlation"].copy()
+                df_rec["p-value"] = df_rec["p-value"].map(lambda x: f"{x:.4g}")
+                st.dataframe(df_rec, hide_index=True, width="stretch")
+
+        st.markdown("#### 6. Random Effects vs Covariates (`correlationRandomEffectsCovariates.txt`)")
+        if len(mt.get("re_cov_correlation", [])) > 0:
+            df_rcv = mt["re_cov_correlation"].sort_values("p-value").copy()
+            df_rcv["p-value"] = df_rcv["p-value"].map(lambda x: f"{x:.4g}")
+            st.dataframe(df_rcv, hide_index=True, width="stretch")
+            st.caption("Nếu p < 0.05 trên tập ngoại, mô hình có thể đang bỏ sót hoặc mô tả chưa đủ ảnh hưởng của covariate đó trên quần thể mới.")
 
     with t_m4:
+        st.markdown("#### Biểu đồ Goodness-of-Fit (GOF) trên Tập Ngoại")
+        gof_mode_choice = st.radio(
+            "Chọn kiểu dự đoán cá thể cho biểu đồ GOF:",
+            ["Conditional Mode (EBE — indivPred_mode)", "Conditional Mean (MCMC — indivPred_mean)"],
+            horizontal=True,
+            key="ext_gof_mode_radio",
+        )
+        diag_for_plot = ev["diag"]
+        if "Mean" in gof_mode_choice and "IPRED_mean" in ev["diag"]["table"].columns:
+            tt_m = ev["diag"]["table"].copy()
+            tt_m["IPRED"] = tt_m["IPRED_mean"]
+            tt_m["IWRES"] = tt_m["IWRES_mean"]
+            diag_for_plot = dict(ev["diag"], table=tt_m)
+        st.plotly_chart(gof_figure(diag_for_plot), width="stretch")
+
+        c_np1, c_np2 = st.columns([1.1, 1.4])
+        with c_np1:
+            st.plotly_chart(_ext_npde_hist_figure(ev["diag"]["table"]["NPDE"].values), width="stretch")
+        with c_np2:
+            st.plotly_chart(residuals_qq_figure(diag_for_plot), width="stretch")
+
+        st.markdown("#### External Visual Predictive Check (VPC / pcVPC)")
+        if len(ev["vpc"]) > 0:
+            vs = ev["vpc_summary"]
+            c_v1, c_v2, c_v3 = st.columns(3)
+            c_v1.metric("Số bin thời gian", f"{vs['n_bins']}")
+            c_v2.metric("Tỷ lệ phân vị nằm trong CI 90%", f"{vs['pct_bins_in_ci']:.1f}%" if np.isfinite(vs["pct_bins_in_ci"]) else "N/A")
+            c_v3.metric(
+                "Quan sát ngoài khoảng dự đoán (PI)",
+                f"{vs['pct_obs_outside_pi']:.1f}%" if np.isfinite(vs["pct_obs_outside_pi"]) else "N/A",
+                f"Lý tưởng ≈ {vs['target_outside_pct']:.0f}%",
+            )
+            st.plotly_chart(vpc_figure(ev["vpc"], None), width="stretch")
+        else:
+            st.info("Tác vụ VPC đã bị tắt trong Scenario.")
+
+    with t_m5:
         st.markdown("#### Đường cong Khớp Cá thể Ngoại (External Individual Fits)")
         ext_r = ev["ext_res"]
         d_ext = ext_r["data"]
@@ -3495,20 +3607,27 @@ def render_external_validation_tab(res, clinical_data=None):
         t_fine = np.linspace(0.0, max(t_max_s, 24.0), 250)
 
         phi_ind = ext_r["phi_hat"][idx_s:idx_s + 1]
+        phi_mean = ext_r["cond_mean"][idx_s:idx_s + 1]
         phi_pop = pk.pop_mean_phi(ext_r)[idx_s:idx_s + 1]
         sub_d = [d_ext["sub_doses"][sel_ext_id]] if "sub_doses" in d_ext else None
         sub_c = [d_ext["sub_cov_events"][sel_ext_id]] if "sub_cov_events" in d_ext else None
+        cm_ext = d_ext.get("cov_mode", "time-varying")
 
         c_ind = pk.predict(ext_r["model_name"], t_fine[None, :], d_ext["dose"][idx_s:idx_s + 1],
                            phi_ind, data=d_ext, sub_doses=sub_d, sub_cov=sub_c,
-                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], subject_ids=[sel_ext_id])[0]
+                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], cov_mode=cm_ext, subject_ids=[sel_ext_id])[0]
+        c_mean = pk.predict(ext_r["model_name"], t_fine[None, :], d_ext["dose"][idx_s:idx_s + 1],
+                            phi_mean, data=d_ext, sub_doses=sub_d, sub_cov=sub_c,
+                            beta=ext_r["beta"], cov_model=ext_r["cov_model"], cov_mode=cm_ext, subject_ids=[sel_ext_id])[0]
         c_pop = pk.predict(ext_r["model_name"], t_fine[None, :], d_ext["dose"][idx_s:idx_s + 1],
                            phi_pop, data=d_ext, sub_doses=sub_d, sub_cov=sub_c,
-                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], subject_ids=[sel_ext_id])[0]
+                           beta=ext_r["beta"], cov_model=ext_r["cov_model"], cov_mode=cm_ext, subject_ids=[sel_ext_id])[0]
 
         fig_ef = go.Figure()
-        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_pop, mode="lines", line=dict(color="#d84315", dash="dash", width=1.8), name="PRED (A Priori)"))
-        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_ind, mode="lines", line=dict(color="#1565c0", width=2.5), name="IPRED (MAP/EBE)"))
+        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_pop, mode="lines", line=dict(color="#d84315", dash="dash", width=1.8), name="popPred (A Priori)"))
+        fig_ef.add_trace(go.Scatter(x=t_fine, y=c_ind, mode="lines", line=dict(color="#1565c0", width=2.5), name="indivPred_mode (MAP/EBE)"))
+        if ev.get("tasks_executed", {}).get("cond_dist", False):
+            fig_ef.add_trace(go.Scatter(x=t_fine, y=c_mean, mode="lines", line=dict(color="#00897b", dash="dot", width=2.0), name="indivPred_mean (MCMC)"))
         fig_ef.add_trace(go.Scatter(x=d_ext["t"][idx_s, mk_s], y=d_ext["y"][idx_s, mk_s], mode="markers",
                                     marker=dict(size=9, color="#2e7d32"), name="DV (Quan sát ngoại)"))
         if len(ev["seq_table"]) > 0:
@@ -3523,15 +3642,17 @@ def render_external_validation_tab(res, clinical_data=None):
         )
         st.plotly_chart(fig_ef, width="stretch")
 
-        st.markdown("#### Bảng Thông số Cá thể Ngoại (External EBE) & Tải xuống CSV")
+        st.markdown("#### Bảng Thông số Cá thể Ngoại (`estimatedIndividualParameters.txt`) & Xuất File Monolix")
         st.dataframe(ev["ebe_table"], hide_index=True, width="stretch")
-        c_dl1, c_dl2, c_dl3 = st.columns(3)
-        c_dl1.download_button("Tải External Diagnostics (CSV)", ev["diag"]["table"].to_csv(index=False), "external_diagnostics.csv", "text/csv", key="dl_ext_diag")
-        c_dl2.download_button("Tải External EBE (CSV)", ev["ebe_table"].to_csv(index=False), "external_ebe.csv", "text/csv", key="dl_ext_ebe")
+        c_dl1, c_dl2, c_dl3, c_dl4 = st.columns(4)
+        c_dl1.download_button("Tải predictions.csv", ev["diag"]["table"].to_csv(index=False), "external_predictions.csv", "text/csv", key="dl_ext_diag")
+        c_dl2.download_button("Tải estimatedIndividualParameters.csv", ev["ebe_table"].to_csv(index=False), "external_individual_parameters.csv", "text/csv", key="dl_ext_ebe")
         if len(ev["seq_table"]) > 0:
-            c_dl3.download_button("Tải Sequential Bayesian (CSV)", ev["seq_table"].to_csv(index=False), "external_sequential_bayes.csv", "text/csv", key="dl_ext_seq")
+            c_dl3.download_button("Tải sequential_bayesian.csv", ev["seq_table"].to_csv(index=False), "external_sequential_bayes.csv", "text/csv", key="dl_ext_seq")
+        if "mlxtran_fixed" in ev:
+            c_dl4.download_button("Xuất dự án Monolix (.mlxtran FIXED)", ev["mlxtran_fixed"], "external_validation_fixed.mlxtran", "text/plain", key="dl_ext_mlxtran")
 
-    with t_m5:
+    with t_m6:
         st.markdown("#### So sánh Đối đầu các Mô hình trên Tập Ngoại (External Model Comparison)")
         hist = st.session_state.get("ext_val_history", [])
         if hist:

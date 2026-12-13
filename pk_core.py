@@ -514,7 +514,7 @@ MODELS = {
 
 
 def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
-            beta=None, cov_model=None, cov_mode="time-varying", tinf=1.0, subject_ids=None):
+            beta=None, cov_model=None, cov_mode=None, tinf=1.0, subject_ids=None):
     """phi [M,P] = log tham số cá thể. Trả về [M,T]; giá trị không hữu hạn -> 0 / 1e30."""
     has_sub_doses = (sub_doses is not None) or (data is not None and "sub_doses" in data)
     
@@ -1103,8 +1103,8 @@ def compute_ebe(res):
     return out
 
 
-def loglik_is(res, n_is=1500, seed=7):
-    """log-likelihood biên bằng importance sampling (proposal t5 quanh phân phối điều kiện). Trả (LL, MC-sd -2LL)."""
+def loglik_is(res, n_is=1500, seed=7, return_individual=False):
+    """log-likelihood biên bằng importance sampling (proposal t5 quanh phân phối điều kiện). Trả (LL, MC-sd -2LL) hoặc kèm per-subject -2LL."""
     rng = np.random.default_rng(seed)
     mean, om, err = pop_mean_phi(res), res["omega"], res["err"]
     P, N = len(res["names"]), res["data"]["N"]
@@ -1138,6 +1138,8 @@ def loglik_is(res, n_is=1500, seed=7):
         var_li[i] = var_w / (n_is * np.maximum(mean_w**2, 1e-30))
     ll_tot = float(li.sum())
     mc_se_m2ll = float(2.0 * np.sqrt(np.sum(var_li)))
+    if return_individual:
+        return ll_tot, mc_se_m2ll, -2.0 * li, 2.0 * np.sqrt(var_li)
     return ll_tot, mc_se_m2ll
 
 
@@ -1229,8 +1231,9 @@ def compute_diagnostics(res, phi_hat, K=500, seed=11):
     mask, N = d["mask"], d["N"]
     mean = pop_mean_phi(res)
     sub_ids = d["ids"] if "ids" in d else None
-    PRED = predict(mn, d["t"], d["dose"], mean, data=d, beta=res["beta"], cov_model=res["cov_model"], subject_ids=sub_ids)
-    IPRED = predict(mn, d["t"], d["dose"], phi_hat, data=d, beta=res["beta"], cov_model=res["cov_model"], subject_ids=sub_ids)
+    cmode = d.get("cov_mode", "time-varying")
+    PRED = predict(mn, d["t"], d["dose"], mean, data=d, beta=res["beta"], cov_model=res["cov_model"], cov_mode=cmode, subject_ids=sub_ids)
+    IPRED = predict(mn, d["t"], d["dose"], phi_hat, data=d, beta=res["beta"], cov_model=res["cov_model"], cov_mode=cmode, subject_ids=sub_ids)
     IWRES = (d["y"] - IPRED) / resid_sd(IPRED, err, error_model=res["error_model"])
     rng = np.random.default_rng(seed)
     PWRES, NPDE = np.zeros((N, d["T"])), np.zeros((N, d["T"]))
@@ -1244,7 +1247,7 @@ def compute_diagnostics(res, phi_hat, K=500, seed=11):
         phi_sim = mean[i] + om * rng.standard_normal((K, len(om)))
         f = predict(mn, np.tile(t, (K, 1)), np.tile(ds, (K, 1)), phi_sim, data=d,
                     sub_doses=sub_d_k, sub_cov=sub_c_k, beta=res["beta"], cov_model=res["cov_model"],
-                    subject_ids=sub_ids_k)
+                    cov_mode=cmode, subject_ids=sub_ids_k)
         ys = (f + resid_sd(f, err, error_model=res["error_model"]) * rng.standard_normal(f.shape))[:, mk]
         yi, mu, n = d["y"][i, mk], ys.mean(0), mk.sum()
         PWRES[i, mk] = (yi - mu) / np.maximum(ys.std(0), 1e-12)
@@ -1266,14 +1269,15 @@ def run_vpc(res, n_rep=200, n_bins=10, pcorr=False, pi=(5, 50, 95), ci=90, seed=
     N, T, mask = d["N"], d["T"], d["mask"]
     rng = np.random.default_rng(seed)
     mean = pop_mean_phi(res)
+    cmode = d.get("cov_mode", "time-varying")
     sub_ids_nrep = np.tile(d["ids"], n_rep) if "ids" in d else None
     phi = np.tile(mean, (n_rep, 1)) + om * rng.standard_normal((n_rep * N, len(om)))
     f = predict(mn, np.tile(d["t"], (n_rep, 1)), np.tile(d["dose"], (n_rep, 1)), phi,
-                data=d, beta=res["beta"], cov_model=res["cov_model"], subject_ids=sub_ids_nrep)
+                data=d, beta=res["beta"], cov_model=res["cov_model"], cov_mode=cmode, subject_ids=sub_ids_nrep)
     sim = (f + resid_sd(f, err, error_model=res["error_model"]) * rng.standard_normal(f.shape)).reshape(n_rep, N, T)
     obs = d["y"].copy()
     sub_ids = d["ids"] if "ids" in d else None
-    PRED = predict(mn, d["t"], d["dose"], mean, data=d, beta=res["beta"], cov_model=res["cov_model"], subject_ids=sub_ids)
+    PRED = predict(mn, d["t"], d["dose"], mean, data=d, beta=res["beta"], cov_model=res["cov_model"], cov_mode=cmode, subject_ids=sub_ids)
     tt = d["t"][mask]
     u = np.unique(tt)
     edges = (u[:-1] + u[1:]) / 2 if len(u) <= n_bins else \
@@ -2631,13 +2635,326 @@ def _compute_vpc_summary(vpc_df, diag_table, pi=(10, 50, 90)):
     }
 
 
+def miao_gel_gastwirth_symmetry_test(values):
+    """
+    Kiểm định đối xứng Miao–Gel–Gastwirth (2006) — đúng thuật toán Monolix `Tests/symmetryResiduals.txt`.
+    Trả về: (statistic_Z, p_value).
+    """
+    vals = np.asarray(values, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    n = len(vals)
+    if n < 4:
+        return np.nan, np.nan
+    med = float(np.median(vals))
+    mean_v = float(np.mean(vals))
+    J = float(np.sqrt(np.pi / 2.0) * np.mean(np.abs(vals - med)))
+    if J <= 1e-12:
+        return 0.0, 1.0
+    T_stat = (mean_v - med) / J
+    # Asymptotic variance of sqrt(n) * (mean - median) / J under normality is pi/2 - 1 (~0.5707963)
+    z_stat = float(np.sqrt(n) * T_stat / np.sqrt(np.pi / 2.0 - 1.0))
+    pval = float(2.0 * (1.0 - norm.cdf(abs(z_stat))))
+    return z_stat, pval
+
+
+def compute_external_monolix_tests(ext_res, diag, eta_mode, eta_mean=None, cond_samples=None):
+    """
+    Trọn bộ kiểm định thống kê `Tests/` chuẩn Monolix 2024R1 trên tập ngoại:
+    1. normalityResiduals (Shapiro-Wilk: IWRES, PWRES, NPDE)
+    2. symmetryResiduals (Miao-Gel-Gastwirth: IWRES, PWRES, NPDE)
+    3. normalityRandomEffects (Shapiro-Wilk: eta_mode & eta_condDist)
+    4. correlationRandomEffects (Pearson r, t-stat, p-value giữa các cặp eta)
+    5. correlationRandomEffectsCovariates (Pearson / ANOVA giữa eta ngoại và mọi covariate)
+    """
+    d = ext_res["data"]
+    names = ext_res["names"]
+    tt = diag["table"]
+
+    # 1 & 2. Residuals Normality & Symmetry
+    res_norm_rows, res_sym_rows = [], []
+    for col in ["IWRES", "PWRES", "NPDE"]:
+        if col not in tt.columns:
+            continue
+        vals = tt[col].dropna().values
+        if 3 <= len(vals) <= 5000:
+            w_stat, p_sw = shapiro(vals)
+            res_norm_rows.append({
+                "Residual": col,
+                "Test": "Shapiro-Wilk",
+                "Statistic": round(float(w_stat), 4),
+                "p-value": float(p_sw),
+                "Kết luận (α=0.05)": "Đạt ✓" if p_sw >= 0.05 else "Lệch ✗",
+            })
+        elif len(vals) > 5000:
+            ks_stat, p_ks = kstest(vals, "norm")
+            res_norm_rows.append({
+                "Residual": col,
+                "Test": "Kolmogorov-Smirnov",
+                "Statistic": round(float(ks_stat), 4),
+                "p-value": float(p_ks),
+                "Kết luận (α=0.05)": "Đạt ✓" if p_ks >= 0.05 else "Lệch ✗",
+            })
+        z_sym, p_sym = miao_gel_gastwirth_symmetry_test(vals)
+        if np.isfinite(z_sym):
+            res_sym_rows.append({
+                "Residual": col,
+                "Test": "Symmetry (Miao-Gel-Gastwirth)",
+                "Statistic (Z)": round(float(z_sym), 4),
+                "p-value": float(p_sym),
+                "Kết luận (α=0.05)": "Đối xứng ✓" if p_sym >= 0.05 else "Bất đối xứng ✗",
+            })
+
+    # 3. Random Effects Normality (Shapiro-Wilk on mode & conditional mean)
+    re_norm_rows = []
+    for j, p in enumerate(names):
+        e_vec = eta_mode[:, j]
+        e_vec = e_vec[np.isfinite(e_vec)]
+        if 3 <= len(e_vec) <= 5000 and np.std(e_vec) > 1e-12:
+            w_s, p_s = shapiro(e_vec)
+            re_norm_rows.append({
+                "Random Effect": f"η_{p} (Mode/EBE)",
+                "Test": "Shapiro-Wilk",
+                "Statistic (W)": round(float(w_s), 4),
+                "p-value": float(p_s),
+                "Kết luận (α=0.05)": "Chuẩn ✓" if p_s >= 0.05 else "Lệch chuẩn ✗",
+            })
+        if eta_mean is not None:
+            em_vec = eta_mean[:, j]
+            em_vec = em_vec[np.isfinite(em_vec)]
+            if 3 <= len(em_vec) <= 5000 and np.std(em_vec) > 1e-12:
+                w_m, p_m = shapiro(em_vec)
+                re_norm_rows.append({
+                    "Random Effect": f"η_{p} (Cond. Mean)",
+                    "Test": "Shapiro-Wilk",
+                    "Statistic (W)": round(float(w_m), 4),
+                    "p-value": float(p_m),
+                    "Kết luận (α=0.05)": "Chuẩn ✓" if p_m >= 0.05 else "Lệch chuẩn ✗",
+                })
+
+    # 4. Random Effects Correlation
+    re_corr_rows = []
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            e1, e2 = eta_mode[:, i], eta_mode[:, j]
+            valid = np.isfinite(e1) & np.isfinite(e2)
+            nv = int(valid.sum())
+            if nv > 3 and np.std(e1[valid]) > 1e-10 and np.std(e2[valid]) > 1e-10:
+                lr = linregress(e1[valid], e2[valid])
+                r_v = float(lr.rvalue)
+                t_v = float(r_v * np.sqrt((nv - 2) / max(1.0 - r_v ** 2, 1e-12)))
+                re_corr_rows.append({
+                    "Pair": f"η_{names[i]} ~ η_{names[j]}",
+                    "Coeff (r)": round(r_v, 4),
+                    "Statistic (t)": round(t_v, 3),
+                    "p-value": float(lr.pvalue),
+                    "Kết luận (α=0.05)": "Độc lập ✓" if lr.pvalue >= 0.05 else "Còn tương quan ✗",
+                })
+
+    # 5. Random Effects vs Covariates Correlation (Monolix correlationRandomEffectsCovariates.txt)
+    re_cov_rows = []
+    bdf = d.get("baseline_cov")
+    cov_types = d.get("cov_types", d.get("detected_covariates", {}))
+    if bdf is not None and len(bdf) == d["N"]:
+        for cname, ctype in cov_types.items():
+            if ctype == "ignore":
+                continue
+            col_k = cname if cname in bdf.columns else (f"{cname}_base" if f"{cname}_base" in bdf.columns else None)
+            if col_k is None:
+                continue
+            for j, p in enumerate(names):
+                ev = eta_mode[:, j]
+                if ctype == "continuous":
+                    xv = pd.to_numeric(bdf[col_k], errors="coerce").values.astype(float)
+                    valid = np.isfinite(xv) & np.isfinite(ev)
+                    nv = int(valid.sum())
+                    if nv > 3 and np.std(xv[valid]) > 1e-10 and np.std(ev[valid]) > 1e-10:
+                        lr = linregress(xv[valid], ev[valid])
+                        r_v = float(lr.rvalue)
+                        t_v = float(r_v * np.sqrt((nv - 2) / max(1.0 - r_v ** 2, 1e-12)))
+                        re_cov_rows.append({
+                            "Random Effect": f"η_{p}",
+                            "Covariate": cname,
+                            "Test": "Pearson",
+                            "Coeff / Stat": f"r={r_v:+.3f} (t={t_v:.2f})",
+                            "p-value": float(lr.pvalue),
+                            "Cảnh báo": "Không lệch ✓" if lr.pvalue >= 0.05 else "Còn tương quan chưa giải thích!",
+                        })
+                else:
+                    cats = bdf[col_k].fillna("NA").astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+                    grps = [ev[(cats == u).values & np.isfinite(ev)] for u in sorted(cats.unique())]
+                    grps = [g for g in grps if len(g) >= 2]
+                    if len(grps) >= 2:
+                        f_stat, p_val = f_oneway(*grps)
+                        if np.isfinite(f_stat) and np.isfinite(p_val):
+                            re_cov_rows.append({
+                                "Random Effect": f"η_{p}",
+                                "Covariate": cname,
+                                "Test": "ANOVA",
+                                "Coeff / Stat": f"F={float(f_stat):.2f}",
+                                "p-value": float(p_val),
+                                "Cảnh báo": "Không lệch ✓" if p_val >= 0.05 else "Còn khác biệt nhóm!",
+                            })
+
+    return {
+        "residuals_normality": pd.DataFrame(res_norm_rows),
+        "residuals_symmetry": pd.DataFrame(res_sym_rows),
+        "re_normality": pd.DataFrame(re_norm_rows),
+        "re_correlation": pd.DataFrame(re_corr_rows),
+        "re_cov_correlation": pd.DataFrame(re_cov_rows),
+    }
+
+
+def generate_monolix_fixed_mlxtran(fixed_spec, ext_csv_filename="external_data.csv",
+                                   export_dir="mlx_external_validation"):
+    """
+    Xuất tệp dự án Monolix 2024R1 (.mlxtran) với toàn bộ tham số quần thể được khóa `method=FIXED`
+    và phương trình covariate căn theo `ref_medians` của tập huấn luyện.
+    """
+    mn = fixed_spec["model_name"]
+    names = fixed_spec["names"]
+    cov_model = fixed_spec["cov_model"]
+    ref_meds = fixed_spec.get("ref_medians", {})
+    err_mode = fixed_spec.get("error_model", "combined")
+    mlx_err = {
+        "constant": "constant(a)",
+        "proportional": "proportional(b)",
+        "combined1": "combined1(a, b)",
+        "combined": "combined2(a, b)",
+    }.get(err_mode, "combined2(a, b)")
+    lib_map = {
+        "1-Compartment IV infusion (multi-dose)": "lib:infusion_1cpt_VCl.txt",
+        "1-Compartment (IV Infusion)": "lib:infusion_1cpt_VCl.txt",
+        "1-Compartment (IV Bolus)": "lib:bolus_1cpt_VCl.txt",
+        "2-Compartment (IV Infusion)": "lib:infusion_2cpt_V1ClQV2.txt",
+        "2-Compartment (IV Bolus)": "lib:bolus_2cpt_V1ClQV2.txt",
+        "1-Compartment (Oral)": "lib:oral1_1cpt_kaVCl.txt",
+    }
+    lib_file = lib_map.get(mn, "lib:infusion_1cpt_VCl.txt")
+
+    req_covs = sorted({c for clist in cov_model.values() for c in clist})
+    header_cols = ["ID", "TIME", "AMT", "TINF", "DV", "EVID"] + req_covs
+    content_lines = [
+        "ID = {use=identifier}",
+        "TIME = {use=time}",
+        "AMT = {use=amount}",
+        "TINF = {use=infusiontime}",
+        "DV = {use=observation, name=DV, type=continuous}",
+        "EVID = {use=eventidentifier}",
+    ]
+    cov_eq_lines = []
+    cov_block = ""
+    for c in req_covs:
+        ctype = fixed_spec.get("cov_types", {}).get(c, "continuous" if c in ref_meds else "categorical")
+        content_lines.append(f"{c} = {{use=covariate, type={ctype}}}")
+        if ctype == "continuous" and c in ref_meds:
+            cov_eq_lines.append(f"t{c} = log({c}/{ref_meds[c]:.6f})")
+    if req_covs:
+        cov_block = "[COVARIATE]\ninput = {" + ", ".join(req_covs) + "}\n"
+        if cov_eq_lines:
+            cov_block += "\nEQUATION:\n" + "\n".join(cov_eq_lines) + "\n"
+
+    ind_inputs, ind_defs, param_lines = [], [], []
+    for j, p in enumerate(names):
+        mlx_p = "Cl" if p == "CL" else p
+        b_vec = fixed_spec["beta"][j]
+        th_val = float(np.exp(b_vec[0]))
+        om_val = float(fixed_spec["omega"][j])
+        ind_inputs.extend([f"{mlx_p}_pop", f"omega_{mlx_p}"])
+        param_lines.append(f"{mlx_p}_pop = {{value={th_val:.6f}, method=FIXED}}")
+        param_lines.append(f"omega_{mlx_p} = {{value={om_val:.6f}, method=FIXED}}")
+        p_covs = cov_model.get(p, [])
+        if p_covs:
+            c_names, b_names = [], []
+            for k, c in enumerate(p_covs):
+                tc = f"t{c}" if c in ref_meds else c
+                bn = f"beta_{mlx_p}_{tc}"
+                c_names.append(tc)
+                b_names.append(bn)
+                ind_inputs.extend([tc, bn])
+                param_lines.append(f"{bn} = {{value={float(b_vec[1 + k]):.6f}, method=FIXED}}")
+            c_str = "{" + ", ".join(c_names) + "}" if len(c_names) > 1 else c_names[0]
+            b_str = "{" + ", ".join(b_names) + "}" if len(b_names) > 1 else b_names[0]
+            ind_defs.append(f"{mlx_p} = {{distribution=logNormal, typical={mlx_p}_pop, covariate={c_str}, coefficient={b_str}, sd=omega_{mlx_p}}}")
+        else:
+            ind_defs.append(f"{mlx_p} = {{distribution=logNormal, typical={mlx_p}_pop, sd=omega_{mlx_p}}}")
+
+    fa, fb = err_free(err_mode)
+    err_inputs = []
+    if fa:
+        err_inputs.append("a")
+        param_lines.append(f"a = {{value={float(fixed_spec['err'][0]):.6f}, method=FIXED}}")
+    if fb:
+        err_inputs.append("b")
+        param_lines.append(f"b = {{value={float(fixed_spec['err'][1]):.6f}, method=FIXED}}")
+
+    return f"""<DATAFILE>
+
+[FILEINFO]
+file = '{ext_csv_filename}'
+delimiter = comma
+header = {{{", ".join(header_cols)}}}
+
+[CONTENT]
+{chr(10).join(content_lines)}
+
+<MODEL>
+
+{cov_block}
+[INDIVIDUAL]
+input = {{{", ".join(ind_inputs)}}}
+
+DEFINITION:
+{chr(10).join(ind_defs)}
+
+[LONGITUDINAL]
+input = {{{", ".join(err_inputs)}}}
+
+file = '{lib_file}'
+
+DEFINITION:
+DV = {{distribution=normal, prediction=Cc, errorModel={mlx_err}}}
+
+<FIT>
+data = DV
+model = DV
+
+<PARAMETER>
+{chr(10).join(param_lines)}
+
+<MONOLIX>
+
+[TASKS]
+populationParameters()
+individualParameters(method = {{conditionalMean, conditionalMode}})
+conditionalDistributionSampling()
+logLikelihood(method = ImportanceSampling)
+plotResult(method = {{indfits, obspred, vpc, residualsscatter, residualsdistribution, parameterdistribution, predictiondistribution}})
+
+[SETTINGS]
+GLOBAL:
+exportpath = '{export_dir}'
+"""
+
+
 def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is=1500,
                             run_mcmc=True, run_seq_bayes=True, seq_mode="sequential",
-                            vpc_pi=(10, 50, 90), vpc_pcorr=False, seed=42):
+                            vpc_pi=(10, 50, 90), vpc_pcorr=False, seed=42, tasks=None):
     """
-    Chạy quy trình Thẩm định Ngoại (External Validation) chuẩn Monolix trên tập dữ liệu độc lập
-    với toàn bộ tham số quần thể (theta, beta, omega, err) và ref_medians được KHÓA CỐ ĐỊNH.
+    Chạy quy trình Thẩm định Ngoại (External Validation) chuẩn 100% Monolix 2024R1
+    trên tập dữ liệu độc lập với toàn bộ tham số quần thể (theta, beta, omega, err)
+    và ref_medians được KHÓA CỐ ĐỊNH (`method=FIXED`).
     """
+    t_cfg = {
+        "ebe": True,
+        "cond_dist": bool(run_mcmc),
+        "ll": True,
+        "diagnostics": True,
+        "vpc": True,
+        "seq_bayes": bool(run_seq_bayes),
+    }
+    if tasks is not None:
+        t_cfg.update(tasks)
+
     ext_data, ext_X, warnings_list = prepare_external_data(ext_source, fixed_spec)
 
     ext_res = {
@@ -2652,12 +2969,24 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
         "X": ext_X,
     }
 
-    # 1. MAP / EBE trên tập ngoại (Fixed population parameters)
-    phi_hat, eta_hat, laplace_cov, max_grad_norm = compute_ebe_fixed(ext_res, n_starts=3)
+    mean_pop = pop_mean_phi(ext_res)
+    om = np.maximum(ext_res["omega"], 1e-6)
+    N, P = ext_data["N"], len(ext_res["names"])
+    cmode = ext_data.get("cov_mode", "time-varying")
+    sub_ids = ext_data["ids"] if "ids" in ext_data else None
+
+    # 1. Task: EBEs (Conditional Mode / MAP)
+    if t_cfg["ebe"]:
+        phi_hat, eta_hat, laplace_cov, max_grad_norm = compute_ebe_fixed(ext_res, n_starts=3)
+    else:
+        phi_hat = mean_pop.copy()
+        eta_hat = np.zeros((N, P))
+        laplace_cov = np.tile(np.diag(om ** 2), (N, 1, 1))
+        max_grad_norm = 0.0
     ext_res["phi_hat"] = phi_hat
 
-    # 2. MCMC Conditional Distribution -> cond_mean, cond_sd -> External -2LL (Importance Sampling)
-    if run_mcmc:
+    # 2. Task: Conditional Distribution Sampling (MCMC Metropolis-Hastings)
+    if t_cfg["cond_dist"]:
         mcmc_out = sample_conditional_distribution_fixed(
             ext_res, phi_hat, laplace_cov, n_burn=150, n_draws=250, thin=1, seed=seed
         )
@@ -2668,27 +2997,94 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     else:
         ext_res["cond_mean"] = phi_hat.copy()
         ext_res["cond_sd"] = np.sqrt(np.maximum(np.diagonal(laplace_cov, axis1=1, axis2=2), 1e-6))
+        ext_res["cond_samples"] = None
         mcmc_accept_rate = np.nan
 
-    ll_ext, mc_se_ext = loglik_is(ext_res, n_is=n_is, seed=seed + 2)
-    ic_ext = {
-        "ll": float(ll_ext),
-        "m2ll": float(-2.0 * ll_ext),
-        "mc_se": float(mc_se_ext),
-        "m2ll_per_obs": float(-2.0 * ll_ext / max(ext_data["nobs"], 1)),
-    }
+    eta_mean = ext_res["cond_mean"] - mean_pop
 
-    # 3. Diagnostics trên tập ngoại: PRED, IPRED, IWRES, PWRES, NPDE (Cholesky decorrelation)
-    diag = compute_diagnostics(ext_res, phi_hat, K=K_npde, seed=seed + 1)
+    # 3. Task: Log-Likelihood (Importance Sampling — total OFV + per-subject individualLL)
+    if t_cfg["ll"]:
+        ll_ext, mc_se_ext, indiv_m2ll, indiv_mc_se = loglik_is(
+            ext_res, n_is=n_is, seed=seed + 2, return_individual=True
+        )
+        m2ll_tot = float(-2.0 * ll_ext)
+        ic_ext = {
+            "ll": float(ll_ext),
+            "m2ll": m2ll_tot,
+            "ofv": m2ll_tot,
+            "aic": m2ll_tot,       # 0 estimated parameters (all FIXED) -> Monolix AIC=BIC=BICc=OFV
+            "bic": m2ll_tot,
+            "bicc": m2ll_tot,
+            "mc_se": float(mc_se_ext),
+            "m2ll_per_obs": float(m2ll_tot / max(ext_data["nobs"], 1)),
+        }
+        indiv_ll_df = pd.DataFrame({
+            "ID": ext_data["ids"],
+            "n_obs": ext_data["mask"].sum(axis=1).astype(int),
+            "-2LL_i (IS)": np.round(indiv_m2ll, 4),
+            "MC_SE_i": np.round(indiv_mc_se, 4),
+            "-2LL / obs": np.round(indiv_m2ll / np.maximum(ext_data["mask"].sum(axis=1), 1), 4),
+        })
+    else:
+        indiv_m2ll = np.full(N, np.nan)
+        ic_ext = {"ll": np.nan, "m2ll": np.nan, "ofv": np.nan, "aic": np.nan, "bic": np.nan, "bicc": np.nan, "mc_se": np.nan, "m2ll_per_obs": np.nan}
+        indiv_ll_df = pd.DataFrame()
+
+    # 4. Task: Predictions & Diagnostics (PRED, PRED_medianCOV, IPRED mode & mean, IWRES mode & mean, PWRES, NPDE)
+    diag = compute_diagnostics(ext_res, phi_hat, K=K_npde if t_cfg["diagnostics"] else 50, seed=seed + 1)
     tt = diag["table"]
-    npde_tests = compute_npde_tests(tt["NPDE"].values)
 
-    # 4. Prediction Metrics Tầng 1 (PRED) & Tầng 2a (IPRED)
+    # Add Monolix-parity columns: popPred_medianCOV, indivPred_mean, indWRes_mean
+    mask = ext_data["mask"]
+    phi_median_cov = np.tile(np.array([float(b[0]) for b in ext_res["beta"]]), (N, 1))
+    pred_med_cov = predict(
+        ext_res["model_name"], ext_data["t"], ext_data["dose"], phi_median_cov,
+        data=ext_data, beta=ext_res["beta"], cov_model=ext_res["cov_model"],
+        cov_mode="baseline", subject_ids=sub_ids,
+    )
+    ipred_mean = predict(
+        ext_res["model_name"], ext_data["t"], ext_data["dose"], ext_res["cond_mean"],
+        data=ext_data, beta=ext_res["beta"], cov_model=ext_res["cov_model"],
+        cov_mode=cmode, subject_ids=sub_ids,
+    )
+    iwres_mean = (ext_data["y"] - ipred_mean) / resid_sd(ipred_mean, ext_res["err"], error_model=ext_res["error_model"])
+    tt["PRED_medianCOV"] = pred_med_cov[mask]
+    tt["IPRED_mean"] = ipred_mean[mask]
+    tt["IWRES_mean"] = iwres_mean[mask]
+
+    npde_tests = compute_npde_tests(tt["NPDE"].values)
+    monolix_tests = compute_external_monolix_tests(
+        ext_res, diag, eta_mode=eta_hat, eta_mean=eta_mean if t_cfg["cond_dist"] else None,
+        cond_samples=ext_res.get("cond_samples"),
+    )
+
+    # Monolix 3-type SD-based Shrinkage (exact match to IndividualParameters/shrinkage.txt: 1 - SD(eta)/omega)
+    shrink_rows = []
+    cond_s = ext_res.get("cond_samples")
+    for j, p in enumerate(ext_res["names"]):
+        om_j = float(om[j])
+        sh_mode = float((1.0 - np.std(eta_hat[:, j], ddof=1 if N > 1 else 0) / om_j) * 100.0) if N > 1 else np.nan
+        sh_mean = float((1.0 - np.std(eta_mean[:, j], ddof=1 if N > 1 else 0) / om_j) * 100.0) if (t_cfg["cond_dist"] and N > 1) else np.nan
+        if cond_s is not None and N > 1:
+            eta_draws = cond_s[:, :, j] - mean_pop[None, :, j]
+            sd_cd = float(np.mean(np.std(eta_draws, axis=1, ddof=1)))
+            sh_cd = float((1.0 - sd_cd / om_j) * 100.0)
+        else:
+            sh_cd = np.nan
+        shrink_rows.append({
+            "Parameter": p,
+            "Shrinkage Mode (%)": round(sh_mode, 2) if np.isfinite(sh_mode) else np.nan,
+            "Shrinkage Mean (%)": round(sh_mean, 2) if np.isfinite(sh_mean) else np.nan,
+            "Shrinkage Cond. Dist (%)": round(sh_cd, 2) if np.isfinite(sh_cd) else np.nan,
+        })
+    shrinkage_table = pd.DataFrame(shrink_rows)
+
+    # 5. Prediction Metrics (Sheiner & Beal 1981): PRED, IPRED (mode), IPRED (mean), BPRED (Sequential TDM)
     metrics_pred = compute_prediction_metrics(tt["DV"].values, tt["PRED"].values, n_boot=1000, seed=seed + 3)
     metrics_ipred = compute_prediction_metrics(tt["DV"].values, tt["IPRED"].values, n_boot=1000, seed=seed + 4)
+    metrics_ipred_mean = compute_prediction_metrics(tt["DV"].values, tt["IPRED_mean"].values, n_boot=1000, seed=seed + 8)
 
-    # 5. Tầng 2b: Sequential Bayesian Forecasting (True Out-of-Sample TDM)
-    if run_seq_bayes:
+    if t_cfg["seq_bayes"]:
         seq_df = compute_sequential_bayesian_forecast(ext_res, mode=seq_mode)
         metrics_bpred = (
             compute_prediction_metrics(seq_df["DV"].values, seq_df["BPRED"].values, n_boot=1000, seed=seed + 5)
@@ -2703,32 +3099,53 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
         metrics_bpred = compute_prediction_metrics([], [])
         metrics_pred_on_seq = compute_prediction_metrics([], [])
 
-    # 6. Tầng 3: External VPC / pcVPC
-    vpc_df = run_vpc(ext_res, n_rep=n_vpc, n_bins=min(10, max(3, ext_data["nobs"] // 15)),
-                     pcorr=vpc_pcorr, pi=vpc_pi, ci=90, seed=seed + 7)
-    vpc_summary = _compute_vpc_summary(vpc_df, tt, pi=vpc_pi)
+    # 6. Task: External VPC / pcVPC
+    if t_cfg["vpc"]:
+        vpc_df = run_vpc(ext_res, n_rep=n_vpc, n_bins=min(10, max(3, ext_data["nobs"] // 15)),
+                         pcorr=vpc_pcorr, pi=vpc_pi, ci=90, seed=seed + 7)
+        vpc_summary = _compute_vpc_summary(vpc_df, tt, pi=vpc_pi)
+    else:
+        vpc_df = pd.DataFrame()
+        vpc_summary = _compute_vpc_summary(None, tt, pi=vpc_pi)
 
-    # 7. Individual EBE Table
-    mean_pop = pop_mean_phi(ext_res)
+    # 7. Individual Parameters Table (matching Monolix estimatedIndividualParameters.txt)
     ebe_rows = []
     for i, sid in enumerate(ext_data["ids"]):
         row_d = {"ID": sid, "n_obs": int(ext_data["mask"][i].sum())}
         for j, p in enumerate(ext_res["names"]):
             row_d[f"{p}_pop"] = round(float(np.exp(mean_pop[i, j])), 4)
             row_d[f"{p}_ebe"] = round(float(np.exp(phi_hat[i, j])), 4)
+            if t_cfg["cond_dist"]:
+                # Exact log-normal mean & SD from MCMC draws
+                p_draws = np.exp(ext_res["cond_samples"][:, i, j])
+                row_d[f"{p}_mean"] = round(float(np.mean(p_draws)), 4)
+                row_d[f"{p}_sd"] = round(float(np.std(p_draws, ddof=1)), 4)
+            else:
+                row_d[f"{p}_mean"] = row_d[f"{p}_ebe"]
+                row_d[f"{p}_sd"] = round(float(np.exp(phi_hat[i, j]) * ext_res["cond_sd"][i, j]), 4)
             row_d[f"eta_{p}"] = round(float(eta_hat[i, j]), 4)
+            row_d[f"eta_{p}_mean"] = round(float(eta_mean[i, j]), 4)
+        if np.isfinite(indiv_m2ll[i]):
+            row_d["-2LL_i"] = round(float(indiv_m2ll[i]), 3)
         ebe_rows.append(row_d)
     ebe_table = pd.DataFrame(ebe_rows)
+
+    mlxtran_fixed = generate_monolix_fixed_mlxtran(fixed_spec)
 
     return {
         "fixed_spec": fixed_spec,
         "ext_res": ext_res,
+        "tasks_executed": t_cfg,
         "diag": diag,
         "npde_tests": npde_tests,
+        "monolix_tests": monolix_tests,
+        "shrinkage_table": shrinkage_table,
+        "individual_ll": indiv_ll_df,
         "metrics_pred": metrics_pred,
         "metrics_bpred": metrics_bpred,
         "metrics_pred_on_seq": metrics_pred_on_seq,
         "metrics_ipred": metrics_ipred,
+        "metrics_ipred_mean": metrics_ipred_mean,
         "seq_table": seq_df,
         "seq_mode": seq_mode,
         "vpc": vpc_df,
@@ -2737,6 +3154,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
         "vpc_summary": vpc_summary,
         "ic_ext": ic_ext,
         "ebe_table": ebe_table,
+        "mlxtran_fixed": mlxtran_fixed,
         "max_grad_norm": float(max_grad_norm),
         "mcmc_accept_rate": float(mcmc_accept_rate) if np.isfinite(mcmc_accept_rate) else np.nan,
         "warnings": warnings_list,
