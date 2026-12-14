@@ -66,6 +66,35 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
     # Strip column names
     df.columns = [str(c).strip() for c in df.columns]
 
+    # Normalize standard Monolix / NONMEM column aliases (case-insensitive)
+    _alias_groups = {
+        "ID": ["id", "subject", "subject_id", "patient_id"],
+        "Time": ["time"],
+        "Amount": ["amount", "amt", "dose"],
+        "DV": ["dv", "y", "conc", "concentration", "obs"],
+        "EVID": ["evid"],
+        "TINFUSION": ["tinfusion"],
+        "TINF": ["tinf"],
+        "RATE": ["rate"],
+        "MDV": ["mdv"],
+        "II": ["ii"],
+        "ADDL": ["addl"],
+        "CMT": ["cmt"],
+        "SS": ["ss"],
+    }
+    rename_map = {}
+    existing_cols = set(df.columns)
+    lower_to_orig = {c.lower(): c for c in df.columns}
+    for canonical, aliases in _alias_groups.items():
+        if canonical in existing_cols:
+            continue
+        for al in aliases:
+            if al in lower_to_orig:
+                rename_map[lower_to_orig[al]] = canonical
+                break
+    if rename_map:
+        df = df.rename(columns=rename_map)
+
     # Deduplicate exact identical rows (e.g. accidental double entry)
     n_raw_rows = len(df)
     df = df.drop_duplicates()
@@ -77,11 +106,16 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         if col not in df.columns:
             raise ValueError(f"Missing required column '{col}' in dataset. Found: {list(df.columns)}")
 
-    # Check duplicate (ID, Time)
-    duplicates = df[df.duplicated(subset=["ID", "Time"], keep=False)]
+    # Check duplicate (ID, Time): allow dose (EVID=1) + obs (EVID=0) at same timestamp when EVID is present
+    if "EVID" in df.columns and not enforce_g4:
+        dup_subset = ["ID", "Time", "EVID"]
+    else:
+        dup_subset = ["ID", "Time"]
+    duplicates = df[df.duplicated(subset=dup_subset, keep=False)]
     if len(duplicates) > 0:
-        dup_info = duplicates[["ID", "Time"]].drop_duplicates().to_dict(orient="records")
-        raise ValueError(f"CRITICAL: Found duplicate (ID, Time) entries in dataset: {dup_info}")
+        dup_info = duplicates[dup_subset].drop_duplicates().to_dict(orient="records")
+        lbl = "(" + ", ".join(dup_subset) + ")"
+        raise ValueError(f"CRITICAL: Found duplicate {lbl} entries in dataset: {dup_info}")
 
     # Standardize '.' to NaN
     parsed_df = df.copy()
@@ -89,14 +123,14 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         parsed_df[col] = parsed_df[col].replace(".", np.nan)
 
     # Convert core numeric columns
-    core_event_cols = ["ID", "Time", "Amount", "DV", "EVID", "TINFUSION", "TINF", "RATE"]
+    core_event_cols = ["ID", "Time", "Amount", "DV", "EVID", "TINFUSION", "TINF", "RATE", "MDV", "II", "ADDL", "CMT", "SS"]
     for col in core_event_cols:
         if col in parsed_df.columns:
             parsed_df[col] = pd.to_numeric(parsed_df[col], errors="coerce")
 
     # Auto-detect all extra columns as covariates (continuous vs categorical)
     known_cat_names = {"sepsis", "sex", "gender", "gen", "genotype", "phenotype",
-                       "cyp2c19", "cyp3a5", "cyp2d6", "slco1b1", "race", "group", "arm"}
+                       "cyp2c19", "cyp3a5", "cyp2d6", "slco1b1", "race", "group", "arm", "fluconazol", "fluconazole"}
     extra_cols = [c for c in parsed_df.columns if c not in core_event_cols]
     detected_covs = {}
     for col in extra_cols:
@@ -116,9 +150,18 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         else:
             detected_covs[col] = "categorical"
 
-    # Classify doses and observations
-    is_dose = parsed_df["Amount"].notna() & (parsed_df["Amount"] > 0)
-    is_obs = parsed_df["DV"].notna()
+    # Classify doses and observations (respecting EVID / MDV when present — standard Monolix/NONMEM)
+    has_evid = "EVID" in parsed_df.columns and parsed_df["EVID"].notna().any()
+    if has_evid:
+        is_dose = (parsed_df["EVID"] == 1) & parsed_df["Amount"].notna() & (parsed_df["Amount"] > 0)
+        is_obs = (parsed_df["EVID"] == 0) & parsed_df["DV"].notna()
+    else:
+        is_dose = parsed_df["Amount"].notna() & (parsed_df["Amount"] > 0)
+        is_obs = parsed_df["DV"].notna() & (~is_dose)
+    if "MDV" in parsed_df.columns and parsed_df["MDV"].notna().any():
+        is_obs = is_obs & (parsed_df["MDV"].fillna(0) != 1)
+    parsed_df["_is_dose"] = is_dose
+    parsed_df["_is_obs"] = is_obs
 
     n_rows = len(parsed_df)
     n_subjects = parsed_df["ID"].nunique()
@@ -193,7 +236,7 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         sdf = parsed_df[parsed_df["ID"] == sid].sort_values("Time")
         
         # Doses (ưu tiên TINFUSION / TINF / RATE theo từng dòng nếu có trong file)
-        d_rows = sdf[sdf["Amount"].notna() & (sdf["Amount"] > 0)]
+        d_rows = sdf[sdf["_is_dose"]]
         d_list = []
         for _, r in d_rows.iterrows():
             amt_val = float(r["Amount"])
@@ -219,7 +262,7 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         sub_doses[sid] = d_list
 
         # Observations
-        o_rows = sdf[sdf["DV"].notna()]
+        o_rows = sdf[sdf["_is_obs"]]
         subject_obs.append(o_rows)
 
         # Time-varying covariates
@@ -229,14 +272,15 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
             events = [(float(r["Time"]), float(r[col])) for _, r in c_rows.iterrows()]
             sub_cov_events[sid][col] = events
 
-        # Baseline covariates (from first record)
-        first_row = sdf.iloc[0]
+        # Baseline covariates (first non-null value per subject)
         base_dict = {"ID": sid}
         for col in baseline_cols:
-            base_dict[col] = first_row[col]
+            nn = sdf[col].dropna()
+            base_dict[col] = nn.iloc[0] if len(nn) > 0 else np.nan
         # Also baseline for time-varying
         for col in time_varying_cols:
-            base_dict[f"{col}_base"] = first_row[col]
+            nn = sdf[col].dropna()
+            base_dict[f"{col}_base"] = nn.iloc[0] if len(nn) > 0 else np.nan
         baseline_records.append(base_dict)
 
     baseline_cov_df = pd.DataFrame(baseline_records)
@@ -282,6 +326,8 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
         report_lines.append(f"  - ID {o['ID']}: DV={o['DV']} at {o['Time']} h -> {o['Reason']} [{o['Action']}]")
 
     anomaly_report = "\n".join(report_lines)
+
+    parsed_df = parsed_df.drop(columns=["_is_dose", "_is_obs"], errors="ignore")
 
     return {
         "raw_df": df,
@@ -432,6 +478,8 @@ def subset_dataset_by_ids(loaded_data, selected_ids):
     raw_sub = raw_df[raw_df["ID"].isin(sel_set)].copy()
     clean_sub = clean_df[clean_df["ID"].isin(sel_set)].copy()
     outliers_sub = [o for o in loaded_data.get("outliers", []) if o.get("ID") in sel_set]
+
+    parsed_df = parsed_df.drop(columns=["_is_dose", "_is_obs"], errors="ignore")
 
     return {
         "raw_df": raw_sub,
