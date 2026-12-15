@@ -479,8 +479,6 @@ def subset_dataset_by_ids(loaded_data, selected_ids):
     clean_sub = clean_df[clean_df["ID"].isin(sel_set)].copy()
     outliers_sub = [o for o in loaded_data.get("outliers", []) if o.get("ID") in sel_set]
 
-    parsed_df = parsed_df.drop(columns=["_is_dose", "_is_obs"], errors="ignore")
-
     return {
         "raw_df": raw_sub,
         "clean_df": clean_sub,

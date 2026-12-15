@@ -614,8 +614,8 @@ def _render_step7_scenario_and_results(proj, gof_figure, residuals_qq_figure, vp
 
     with st.expander("Cấu hình thuật toán Mô phỏng & Bayesian (Monolix Task Settings)", expanded=False):
         c_o1, c_o2, c_o3, c_o4 = st.columns(4)
-        ext_k_npde = c_o1.select_slider("Số mô phỏng NPDE (K)", options=[200, 500, 1000, 2000], value=1000, key="ext_k_npde")
-        ext_n_vpc = c_o2.select_slider("Số mô phỏng VPC (n_rep)", options=[100, 200, 300, 500, 1000], value=300, key="ext_n_vpc")
+        ext_k_npde = c_o1.select_slider("Số mô phỏng NPDE (K)", options=[200, 500, 1000, 2000], value=500, key="ext_k_npde")
+        ext_n_vpc = c_o2.select_slider("Số mô phỏng VPC (n_rep)", options=[100, 200, 300, 500, 1000], value=200, key="ext_n_vpc")
         ext_n_is = c_o3.select_slider("Mẫu Importance Sampling (-2LL)", options=[500, 1000, 1500, 3000], value=1000, key="ext_n_is")
         ext_seq_mode = c_o4.selectbox(
             "Chế độ Sequential Bayesian", ["sequential", "first_sample"],
@@ -632,53 +632,56 @@ def _render_step7_scenario_and_results(proj, gof_figure, residuals_qq_figure, vp
         "Run Scenario — Chạy Thẩm định Ngoại Chuẩn Monolix (FIXED Parameters)",
         type="primary", use_container_width=True, key="btn_run_ext_val",
     ):
-        with st.spinner("Đang thực thi kịch bản Monolix: FIXED → EBEs → Conditional Distribution → Log-Likelihood (IS) → Tests/ & VPC..."):
-            try:
-                fixed_spec = ep.build_spec(proj)
-                ev_out = pk.run_external_validation(
-                    proj["data"],
-                    fixed_spec,
-                    K_npde=int(ext_k_npde),
-                    n_vpc=int(ext_n_vpc),
-                    n_is=int(ext_n_is),
-                    run_mcmc=bool(task_cond),
-                    run_seq_bayes=bool(task_seq),
-                    seq_mode=ext_seq_mode,
-                    vpc_pi=ext_vpc_pi,
-                    vpc_pcorr=bool(ext_vpc_pcorr),
-                    seed=42,
-                    tasks={
-                        "ebe": bool(task_ebe),
-                        "cond_dist": bool(task_cond),
-                        "ll": bool(task_ll),
-                        "diagnostics": bool(task_vpc),
-                        "vpc": bool(task_vpc),
-                        "seq_bayes": bool(task_seq),
-                    },
-                )
-                ev_out["monolix_csv"] = ep.export_monolix_csv(proj["data"], fixed_spec).to_csv(index=False)
-                st.session_state["ext_val_res"] = ev_out
-                hist = list(st.session_state.get("ext_val_history", []))
-                entry = {
-                    "Mô hình": fixed_spec["label"],
-                    "Tập ngoại": proj.get("data_name", "External"),
-                    "N / nobs": f"{proj['data']['N']} / {proj['data']['nobs']}",
-                    "External -2LL": round(ev_out["ic_ext"]["m2ll"], 2) if np.isfinite(ev_out["ic_ext"]["m2ll"]) else np.nan,
-                    "MDPE PRED (%)": round(ev_out["metrics_pred"]["mdpe"], 2),
-                    "MDAPE PRED (%)": round(ev_out["metrics_pred"]["mdape"], 2),
-                    "F20 PRED (%)": round(ev_out["metrics_pred"]["f20"], 1),
-                    "F30 PRED (%)": round(ev_out["metrics_pred"]["f30"], 1),
-                    "MDAPE BPRED (%)": round(ev_out["metrics_bpred"]["mdape"], 2) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
-                    "F20 BPRED (%)": round(ev_out["metrics_bpred"]["f20"], 1) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
-                    "NPDE p_global": round(ev_out["npde_tests"]["p_global"], 4) if np.isfinite(ev_out["npde_tests"]["p_global"]) else np.nan,
-                    "VPC Bin Đạt (%)": round(ev_out["vpc_summary"]["pct_bins_in_ci"], 1) if np.isfinite(ev_out["vpc_summary"]["pct_bins_in_ci"]) else np.nan,
-                }
-                hist = [h for h in hist if not (h["Mô hình"] == entry["Mô hình"] and h["Tập ngoại"] == entry["Tập ngoại"])]
-                hist.append(entry)
-                st.session_state["ext_val_history"] = hist
-                st.success("Hoàn tất kịch bản Thẩm định Ngoại chuẩn Monolix 2024R1!")
-            except Exception as e:
-                st.error(f"Lỗi trong quá trình Thẩm định Ngoại: {e}")
+        prog_bar = st.progress(0.0, text="Đang khởi tạo kịch bản Thẩm định Ngoại Monolix...")
+        try:
+            fixed_spec = ep.build_spec(proj)
+            ev_out = pk.run_external_validation(
+                proj["data"],
+                fixed_spec,
+                K_npde=int(ext_k_npde),
+                n_vpc=int(ext_n_vpc),
+                n_is=int(ext_n_is),
+                run_mcmc=bool(task_cond),
+                run_seq_bayes=bool(task_seq),
+                seq_mode=ext_seq_mode,
+                vpc_pi=ext_vpc_pi,
+                vpc_pcorr=bool(ext_vpc_pcorr),
+                seed=42,
+                tasks={
+                    "ebe": bool(task_ebe),
+                    "cond_dist": bool(task_cond),
+                    "ll": bool(task_ll),
+                    "diagnostics": bool(task_vpc),
+                    "vpc": bool(task_vpc),
+                    "seq_bayes": bool(task_seq),
+                },
+                progress_cb=lambda p, m: prog_bar.progress(float(min(max(p, 0.0), 1.0)), text=m),
+            )
+            prog_bar.empty()
+            ev_out["monolix_csv"] = ep.export_monolix_csv(proj["data"], fixed_spec).to_csv(index=False)
+            st.session_state["ext_val_res"] = ev_out
+            hist = list(st.session_state.get("ext_val_history", []))
+            entry = {
+                "Mô hình": fixed_spec["label"],
+                "Tập ngoại": proj.get("data_name", "External"),
+                "N / nobs": f"{proj['data']['N']} / {proj['data']['nobs']}",
+                "External -2LL": round(ev_out["ic_ext"]["m2ll"], 2) if np.isfinite(ev_out["ic_ext"]["m2ll"]) else np.nan,
+                "MDPE PRED (%)": round(ev_out["metrics_pred"]["mdpe"], 2),
+                "MDAPE PRED (%)": round(ev_out["metrics_pred"]["mdape"], 2),
+                "F20 PRED (%)": round(ev_out["metrics_pred"]["f20"], 1),
+                "F30 PRED (%)": round(ev_out["metrics_pred"]["f30"], 1),
+                "MDAPE BPRED (%)": round(ev_out["metrics_bpred"]["mdape"], 2) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
+                "F20 BPRED (%)": round(ev_out["metrics_bpred"]["f20"], 1) if ev_out["metrics_bpred"]["n"] > 0 else np.nan,
+                "NPDE p_global": round(ev_out["npde_tests"]["p_global"], 4) if np.isfinite(ev_out["npde_tests"]["p_global"]) else np.nan,
+                "VPC Bin Đạt (%)": round(ev_out["vpc_summary"]["pct_bins_in_ci"], 1) if np.isfinite(ev_out["vpc_summary"]["pct_bins_in_ci"]) else np.nan,
+            }
+            hist = [h for h in hist if not (h["Mô hình"] == entry["Mô hình"] and h["Tập ngoại"] == entry["Tập ngoại"])]
+            hist.append(entry)
+            st.session_state["ext_val_history"] = hist
+            st.success("Hoàn tất kịch bản Thẩm định Ngoại chuẩn Monolix 2024R1!")
+        except Exception as e:
+            prog_bar.empty()
+            st.error(f"Lỗi trong quá trình Thẩm định Ngoại: {e}")
 
     ev = st.session_state.get("ext_val_res", None)
     if ev is None:

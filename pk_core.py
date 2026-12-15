@@ -77,14 +77,15 @@ def model_2cpt_iv(t, dose, V1, CL, Q, V2):
 
 def solve_2cpt_iv_multidose(doses, default_tinf, t_obs, V1, CL, Q, V2):
     """
-    Bộ giải đa liều giải tích chính xác cho 2-ngăn IV (Bolus và Infusion).
+    Bộ giải đa liều giải tích chính xác cho 2-ngăn IV (Bolus và Infusion) — vector hóa NumPy.
     Áp dụng nguyên lý xếp chồng nồng độ giải tích (Analytical Superposition).
     """
     t_obs = np.asarray(t_obs, dtype=float)
     scalar = (t_obs.ndim == 0)
     if scalar:
         t_obs = t_obs.reshape(1)
-    out = np.zeros(len(t_obs), dtype=float)
+    if not doses:
+        return 0.0 if scalar else np.zeros(len(t_obs), dtype=float)
     k10 = CL / max(V1, 1e-6)
     k12 = Q / max(V1, 1e-6)
     k21 = Q / max(V2, 1e-6)
@@ -96,57 +97,57 @@ def solve_2cpt_iv_multidose(doses, default_tinf, t_obs, V1, CL, Q, V2):
     diff = be - al if abs(be - al) >= 1e-9 else 1e-9
     A = (k21 - al) / diff
     B = (k21 - be) / (-diff)
-    
-    for d in doses:
-        td = float(d[0])
-        amt = float(d[1])
-        ti = float(d[2]) if len(d) > 2 else float(default_tinf)
-        ti = max(ti, 0.001)
-        R = amt / ti
-        for i, to in enumerate(t_obs):
-            if to < td:
-                continue
-            dt = to - td
-            if dt <= ti:
-                term_a = (A / al) * (1.0 - np.exp(-al * dt))
-                term_b = (B / be) * (1.0 - np.exp(-be * dt))
-                out[i] += (R / V1) * (term_a + term_b)
-            else:
-                term_a = (A / al) * (1.0 - np.exp(-al * ti)) * np.exp(-al * (dt - ti))
-                term_b = (B / be) * (1.0 - np.exp(-be * ti)) * np.exp(-be * (dt - ti))
-                out[i] += (R / V1) * (term_a + term_b)
-    return out[0] if scalar else out
+
+    td = np.array([float(d[0]) for d in doses], dtype=float)[:, None]
+    amt = np.array([float(d[1]) for d in doses], dtype=float)[:, None]
+    ti = np.maximum(np.array([float(d[2]) if len(d) > 2 else float(default_tinf) for d in doses], dtype=float), 0.001)[:, None]
+    R = amt / ti
+
+    dt = t_obs[None, :] - td
+    active = dt >= 0.0
+    dt_pos = np.where(active, dt, 0.0)
+    in_inf = dt_pos <= ti
+    t_el = np.where(in_inf, 0.0, dt_pos - ti)
+    t_dur = np.where(in_inf, dt_pos, ti)
+
+    term_a = (A / al) * (1.0 - np.exp(-al * t_dur)) * np.exp(-al * t_el)
+    term_b = (B / be) * (1.0 - np.exp(-be * t_dur)) * np.exp(-be * t_el)
+    contrib = np.where(active, (R / V1) * (term_a + term_b), 0.0)
+    out = contrib.sum(axis=0)
+    return float(out[0]) if scalar else out
 
 
 def solve_1cpt_oral_multidose(doses, t_obs, ka, V, CL):
-    """Bộ giải đa liều giải tích chính xác cho 1-ngăn đường uống (Oral hấp thu bậc 1)."""
+    """Bộ giải đa liều giải tích chính xác cho 1-ngăn đường uống (Oral hấp thu bậc 1) — vector hóa NumPy."""
     t_obs = np.asarray(t_obs, dtype=float)
     scalar = (t_obs.ndim == 0)
     if scalar:
         t_obs = t_obs.reshape(1)
-    out = np.zeros(len(t_obs), dtype=float)
+    if not doses:
+        return 0.0 if scalar else np.zeros(len(t_obs), dtype=float)
     k = CL / max(V, 1e-6)
     d = ka - k
-    for d_item in doses:
-        td, amt = float(d_item[0]), float(d_item[1])
-        for i, to in enumerate(t_obs):
-            if to < td:
-                continue
-            dt = to - td
-            if abs(d) < 1e-6:
-                out[i] += (amt * ka / V) * dt * np.exp(-k * dt)
-            else:
-                out[i] += (amt * ka / (V * d)) * (np.exp(-k * dt) - np.exp(-ka * dt))
-    return out[0] if scalar else out
+    td = np.array([float(x[0]) for x in doses], dtype=float)[:, None]
+    amt = np.array([float(x[1]) for x in doses], dtype=float)[:, None]
+    dt = t_obs[None, :] - td
+    active = dt >= 0.0
+    dt_pos = np.where(active, dt, 0.0)
+    if abs(d) < 1e-6:
+        val = (amt * ka / V) * dt_pos * np.exp(-k * dt_pos)
+    else:
+        val = (amt * ka / (V * d)) * (np.exp(-k * dt_pos) - np.exp(-ka * dt_pos))
+    out = np.where(active, val, 0.0).sum(axis=0)
+    return float(out[0]) if scalar else out
 
 
 def solve_2cpt_oral_multidose(doses, t_obs, ka, V1, CL, Q, V2):
-    """Bộ giải đa liều giải tích chính xác cho 2-ngăn đường uống (Oral 2-cpt)."""
+    """Bộ giải đa liều giải tích chính xác cho 2-ngăn đường uống (Oral 2-cpt) — vector hóa NumPy."""
     t_obs = np.asarray(t_obs, dtype=float)
     scalar = (t_obs.ndim == 0)
     if scalar:
         t_obs = t_obs.reshape(1)
-    out = np.zeros(len(t_obs), dtype=float)
+    if not doses:
+        return 0.0 if scalar else np.zeros(len(t_obs), dtype=float)
     k10 = CL / max(V1, 1e-6)
     k12 = Q / max(V1, 1e-6)
     k21 = Q / max(V2, 1e-6)
@@ -161,16 +162,15 @@ def solve_2cpt_oral_multidose(doses, t_obs, ka, V1, CL, Q, V2):
     A = (k21 - al) / ((ka - al) * (be - al))
     B = (k21 - be) / ((ka - be) * (al - be))
     Cc = (k21 - ka) / ((al - ka) * (be - ka))
-    
-    for d_item in doses:
-        td, amt = float(d_item[0]), float(d_item[1])
-        for i, to in enumerate(t_obs):
-            if to < td:
-                continue
-            dt = to - td
-            val = (amt * ka / V1) * (A * np.exp(-al * dt) + B * np.exp(-be * dt) + Cc * np.exp(-ka * dt))
-            out[i] += max(0.0, val)
-    return out[0] if scalar else out
+
+    td = np.array([float(x[0]) for x in doses], dtype=float)[:, None]
+    amt = np.array([float(x[1]) for x in doses], dtype=float)[:, None]
+    dt = t_obs[None, :] - td
+    active = dt >= 0.0
+    dt_pos = np.where(active, dt, 0.0)
+    val = (amt * ka / V1) * (A * np.exp(-al * dt_pos) + B * np.exp(-be * dt_pos) + Cc * np.exp(-ka * dt_pos))
+    out = np.where(active, np.maximum(0.0, val), 0.0).sum(axis=0)
+    return float(out[0]) if scalar else out
 
 
 def solve_3cpt_iv_multidose(doses, default_tinf, t_obs, V1, CL, Q2, V2, Q3, V3):
@@ -542,6 +542,120 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
                 subject_ids = ids if ids is not None else np.arange(N)
             elif has_time_varying:
                 raise ValueError("subject_ids must be explicitly provided when M != N with time-varying covariates")
+
+        # ── Fast-path vector hóa toàn bộ M mẫu khi cùng 1 bệnh nhân (IS / NPDE: nhanh gấp 50-200x) ──
+        if (
+            M > 8 and not has_time_varying and subject_ids is not None
+            and len(subject_ids) == M and np.all(subject_ids == subject_ids[0])
+            and model_name in (
+                "1-Compartment (Oral)", "2-Compartment (Oral)",
+                "1-Compartment IV infusion (multi-dose)", "1-Compartment (IV Infusion)", "1-Compartment (IV Bolus)",
+                "2-Compartment (IV Infusion)", "2-Compartment (IV Bolus)",
+            )
+        ):
+            sid0 = subject_ids[0]
+            if sub_doses is not None and len(sub_doses) > 0:
+                d0 = sub_doses[0]
+            elif data is not None and "sub_doses" in data and sid0 in data["sub_doses"]:
+                d0 = data["sub_doses"][sid0]
+            else:
+                d_val0 = float(dose[0, 0] if hasattr(dose, "shape") and dose.ndim > 1 else (dose[0] if hasattr(dose, "__len__") else dose))
+                d0 = [(0.0, d_val0, default_tinf)]
+            if "Bolus" in model_name:
+                d0 = [(x[0], x[1], 0.01) for x in d0]
+            t0 = t[0] if hasattr(t, "shape") and t.ndim > 1 else np.asarray(t, dtype=float)
+            if not d0:
+                return np.zeros((M, T), dtype=float)
+            td = np.array([float(x[0]) for x in d0], dtype=float)[:, None]        # [D, 1]
+            amt = np.array([float(x[1]) for x in d0], dtype=float)[:, None]       # [D, 1]
+            dt = t0[None, :] - td                                                 # [D, T]
+            act = dt >= 0.0
+            dt_pos = np.where(act, dt, 0.0)                                       # [D, T]
+
+            if model_name == "1-Compartment (Oral)":
+                ka = np.exp(phi[:, 0])[:, None, None]                             # [M, 1, 1]
+                V = np.maximum(np.exp(phi[:, 1]), 1e-6)[:, None, None]
+                CL = np.exp(phi[:, 2])[:, None, None]
+                k = CL / V
+                d_ak = ka - k
+                small = np.abs(d_ak) < 1e-6
+                dt3 = dt_pos[None, :, :]                                          # [1, D, T]
+                amt3 = amt[None, :, :]
+                c_reg = (amt3 * ka / (V * np.where(small, 1.0, d_ak))) * (np.exp(-k * dt3) - np.exp(-ka * dt3))
+                c_sm = (amt3 * ka / V) * dt3 * np.exp(-k * dt3)
+                val = np.where(small, c_sm, c_reg)
+                out = np.where(act[None, :, :], val, 0.0).sum(axis=1)
+                return np.where(np.isfinite(out), out, 1e30)
+
+            elif model_name == "2-Compartment (Oral)":
+                ka = np.exp(phi[:, 0])
+                V1 = np.maximum(np.exp(phi[:, 1]), 1e-6)
+                CL = np.exp(phi[:, 2])
+                Q = np.exp(phi[:, 3])
+                V2 = np.maximum(np.exp(phi[:, 4]), 1e-6)
+                k10, k12, k21 = CL / V1, Q / V1, Q / V2
+                S = k10 + k12 + k21
+                P_k = k10 * k21
+                disc = np.sqrt(np.maximum(S * S - 4.0 * P_k, 1e-30))
+                al = np.maximum((S + disc) / 2.0, 1e-9)
+                be = np.maximum((S - disc) / 2.0, 1e-9)
+                ka = np.where(np.abs(ka - al) < 1e-5 * al, ka * (1.0 + 1e-4), ka)
+                ka = np.where(np.abs(ka - be) < 1e-5 * be, ka * (1.0 + 1e-4), ka)
+                A = ((k21 - al) / ((ka - al) * (be - al)))[:, None, None]
+                B = ((k21 - be) / ((ka - be) * (al - be)))[:, None, None]
+                Cc = ((k21 - ka) / ((al - ka) * (be - ka)))[:, None, None]
+                dt3 = dt_pos[None, :, :]
+                val = (amt[None, :, :] * (ka / V1)[:, None, None]) * (
+                    A * np.exp(-al[:, None, None] * dt3)
+                    + B * np.exp(-be[:, None, None] * dt3)
+                    + Cc * np.exp(-ka[:, None, None] * dt3)
+                )
+                out = np.where(act[None, :, :], np.maximum(0.0, val), 0.0).sum(axis=1)
+                return np.where(np.isfinite(out), out, 1e30)
+
+            elif model_name in ("1-Compartment IV infusion (multi-dose)", "1-Compartment (IV Infusion)", "1-Compartment (IV Bolus)"):
+                if model_name == "1-Compartment IV infusion (multi-dose)":
+                    CL = np.exp(phi[:, 0])[:, None, None]
+                    V = np.maximum(np.exp(phi[:, 1]), 1e-6)[:, None, None]
+                else:
+                    V = np.maximum(np.exp(phi[:, 0]), 1e-6)[:, None, None]
+                    CL = np.exp(phi[:, 1])[:, None, None]
+                ti = np.maximum(np.array([float(x[2]) if len(x) > 2 else float(default_tinf) for x in d0], dtype=float), 0.001)[:, None]
+                R = amt / ti                                                      # [D, 1]
+                in_inf = dt_pos <= ti
+                t_dur = np.where(in_inf, dt_pos, ti)[None, :, :]
+                t_el = np.where(in_inf, 0.0, dt_pos - ti)[None, :, :]
+                k = CL / V
+                val = (R[None, :, :] / np.maximum(CL, 1e-9)) * (1.0 - np.exp(-k * t_dur)) * np.exp(-k * t_el)
+                out = np.where(act[None, :, :], val, 0.0).sum(axis=1)
+                return np.where(np.isfinite(out), out, 1e30)
+
+            elif model_name in ("2-Compartment (IV Infusion)", "2-Compartment (IV Bolus)"):
+                V1 = np.maximum(np.exp(phi[:, 0]), 1e-6)
+                CL = np.exp(phi[:, 1])
+                Q = np.exp(phi[:, 2])
+                V2 = np.maximum(np.exp(phi[:, 3]), 1e-6)
+                k10, k12, k21 = CL / V1, Q / V1, Q / V2
+                S = k10 + k12 + k21
+                P_k = k10 * k21
+                disc = np.sqrt(np.maximum(S * S - 4.0 * P_k, 1e-30))
+                al = np.maximum((S + disc) / 2.0, 1e-9)
+                be = np.maximum((S - disc) / 2.0, 1e-9)
+                diff = np.where(np.abs(be - al) >= 1e-9, be - al, 1e-9)
+                A = ((k21 - al) / diff)[:, None, None]
+                B = ((k21 - be) / (-diff))[:, None, None]
+                ti = np.maximum(np.array([float(x[2]) if len(x) > 2 else float(default_tinf) for x in d0], dtype=float), 0.001)[:, None]
+                R = amt / ti
+                in_inf = dt_pos <= ti
+                t_dur = np.where(in_inf, dt_pos, ti)[None, :, :]
+                t_el = np.where(in_inf, 0.0, dt_pos - ti)[None, :, :]
+                al3, be3 = al[:, None, None], be[:, None, None]
+                val = (R[None, :, :] / V1[:, None, None]) * (
+                    (A / al3) * (1.0 - np.exp(-al3 * t_dur)) * np.exp(-al3 * t_el)
+                    + (B / be3) * (1.0 - np.exp(-be3 * t_dur)) * np.exp(-be3 * t_el)
+                )
+                out = np.where(act[None, :, :], val, 0.0).sum(axis=1)
+                return np.where(np.isfinite(out), out, 1e30)
 
         for m in range(M):
             if subject_ids is not None:
@@ -1078,8 +1192,9 @@ def run_saem(data, model_name, init, cov_model, error_model="combined",
 # ───────────────────────── Hậu xử lý ─────────────────────────
 def _subj(res, i):
     d = res["data"]
-    sub_d = [d["sub_doses"][d["ids"][i]]] if "sub_doses" in d else None
-    sub_c = [d["sub_cov_events"][d["ids"][i]]] if "sub_cov_events" in d else None
+    sid = d["ids"][i] if "ids" in d else i
+    sub_d = [d["sub_doses"][sid]] if ("sub_doses" in d and sid in d["sub_doses"]) else None
+    sub_c = [d["sub_cov_events"].get(sid, {})] if "sub_cov_events" in d else None
     return d["t"][i:i + 1], d["y"][i:i + 1], d["mask"][i:i + 1], d["dose"][i:i + 1], sub_d, sub_c
 
 
@@ -2235,7 +2350,7 @@ def _subject_neg_log_posterior(eta, mean_i, om, res, t, y, mk, ds, sub_d, sub_c,
     return val if np.isfinite(val) else 1e30
 
 
-def _optimize_subject_map(mean_i, om, res, t, y, mk, ds, sub_d, sub_c, sid, n_starts=3):
+def _optimize_subject_map(mean_i, om, res, t, y, mk, ds, sub_d, sub_c, sid, n_starts=3, compute_hessian=True, x0_init=None):
     """
     Tìm nghiệm MAP toàn cục cho 1 cá thể bằng đa điểm khởi tạo (L-BFGS-B + BFGS polish)
     và tính Hessian số học (xấp xỉ Laplace) + chuẩn gradient tại nghiệm.
@@ -2249,22 +2364,25 @@ def _optimize_subject_map(mean_i, om, res, t, y, mk, ds, sub_d, sub_c, sid, n_st
         return _subject_neg_log_posterior(eta, mean_i, om_safe, res, t, y, mk, ds, sub_d, sub_c, sid)
 
     bounds = [(-6.0 * om_safe[j], 6.0 * om_safe[j]) for j in range(P)]
-    starts = [np.zeros(P)]
+    starts = [np.asarray(x0_init, dtype=float)] if x0_init is not None else [np.zeros(P)]
     if n_starts >= 2:
         starts.append(0.5 * om_safe)
     if n_starts >= 3:
         starts.append(-0.5 * om_safe)
 
-    best_x = np.zeros(P)
+    best_x = starts[0].copy()
     best_f = obj(best_x)
     for x0 in starts:
-        r = minimize(obj, x0, method="L-BFGS-B", bounds=bounds, options={"ftol": 1e-12, "gtol": 1e-8})
+        r = minimize(obj, x0, method="L-BFGS-B", bounds=bounds, options={"ftol": 1e-11, "gtol": 1e-7})
         if np.isfinite(r.fun) and r.fun < best_f:
             best_f = float(r.fun)
             best_x = np.asarray(r.x, dtype=float)
 
+    if not compute_hessian:
+        return best_x, np.diag(om_safe ** 2), 0.0
+
     # Unconstrained BFGS polish for tight gradient accuracy (accept if improved & inside safe envelope)
-    r_pol = minimize(obj, best_x, method="BFGS", options={"gtol": 1e-8, "maxiter": 100})
+    r_pol = minimize(obj, best_x, method="BFGS", options={"gtol": 1e-8, "maxiter": 80})
     if np.isfinite(r_pol.fun) and r_pol.fun <= best_f and np.all(np.abs(r_pol.x) <= 8.0 * om_safe):
         best_f = float(r_pol.fun)
         best_x = np.asarray(r_pol.x, dtype=float)
@@ -2434,6 +2552,7 @@ def compute_sequential_bayesian_forecast(ext_res, mode="sequential"):
         )[0]
 
         cached_first_eta = None
+        prev_eta = None
         for k in range(1, len(obs_idx)):
             target_j = int(obs_idx[k])
             if mode == "first_sample":
@@ -2442,7 +2561,8 @@ def compute_sequential_bayesian_forecast(ext_res, mode="sequential"):
                     mk_hist = np.zeros_like(mk, dtype=bool)
                     mk_hist[0, hist_idx] = True
                     cached_first_eta, _, _ = _optimize_subject_map(
-                        mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid, n_starts=2
+                        mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid,
+                        n_starts=1, compute_hessian=False
                     )
                 eta_hist = cached_first_eta
             else:
@@ -2450,8 +2570,10 @@ def compute_sequential_bayesian_forecast(ext_res, mode="sequential"):
                 mk_hist = np.zeros_like(mk, dtype=bool)
                 mk_hist[0, hist_idx] = True
                 eta_hist, _, _ = _optimize_subject_map(
-                    mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid, n_starts=2
+                    mean[i], om, ext_res, t, y, mk_hist, ds, sub_d, sub_c, sid,
+                    n_starts=1, compute_hessian=False, x0_init=prev_eta
                 )
+                prev_eta = eta_hist
 
             phi_hist = (mean[i] + eta_hist)[None]
             c_bpred = float(predict(
@@ -2999,12 +3121,19 @@ exportpath = '{export_dir}'
 
 def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is=1500,
                             run_mcmc=True, run_seq_bayes=True, seq_mode="sequential",
-                            vpc_pi=(10, 50, 90), vpc_pcorr=False, seed=42, tasks=None):
+                            vpc_pi=(10, 50, 90), vpc_pcorr=False, seed=42, tasks=None, progress_cb=None):
     """
     Chạy quy trình Thẩm định Ngoại (External Validation) chuẩn 100% Monolix 2024R1
     trên tập dữ liệu độc lập với toàn bộ tham số quần thể (theta, beta, omega, err)
     và ref_medians được KHÓA CỐ ĐỊNH (`method=FIXED`).
     """
+    def _prog(pct, msg):
+        if progress_cb is not None:
+            try:
+                progress_cb(pct, msg)
+            except Exception:
+                pass
+
     t_cfg = {
         "ebe": True,
         "cond_dist": bool(run_mcmc),
@@ -3016,6 +3145,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     if tasks is not None:
         t_cfg.update(tasks)
 
+    _prog(0.05, "1/6 — Chuẩn bị dữ liệu ngoại (Zero-Leakage Covariate Alignment)...")
     ext_data, ext_X, warnings_list = prepare_external_data(ext_source, fixed_spec)
 
     ext_res = {
@@ -3037,8 +3167,9 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     sub_ids = ext_data["ids"] if "ids" in ext_data else None
 
     # 1. Task: EBEs (Conditional Mode / MAP)
+    _prog(0.15, f"2/6 — Đang tính EBEs / MAP cho {N} bệnh nhân ngoại...")
     if t_cfg["ebe"]:
-        phi_hat, eta_hat, laplace_cov, max_grad_norm = compute_ebe_fixed(ext_res, n_starts=3)
+        phi_hat, eta_hat, laplace_cov, max_grad_norm = compute_ebe_fixed(ext_res, n_starts=2)
     else:
         phi_hat = mean_pop.copy()
         eta_hat = np.zeros((N, P))
@@ -3047,9 +3178,10 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     ext_res["phi_hat"] = phi_hat
 
     # 2. Task: Conditional Distribution Sampling (MCMC Metropolis-Hastings)
+    _prog(0.32, "3/6 — Đang lấy mẫu Conditional Distribution (MCMC)...")
     if t_cfg["cond_dist"]:
         mcmc_out = sample_conditional_distribution_fixed(
-            ext_res, phi_hat, laplace_cov, n_burn=150, n_draws=250, thin=1, seed=seed
+            ext_res, phi_hat, laplace_cov, n_burn=100, n_draws=200, thin=1, seed=seed
         )
         ext_res["cond_mean"] = mcmc_out["cond_mean"]
         ext_res["cond_sd"] = mcmc_out["cond_sd"]
@@ -3064,6 +3196,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     eta_mean = ext_res["cond_mean"] - mean_pop
 
     # 3. Task: Log-Likelihood (Importance Sampling — total OFV + per-subject individualLL)
+    _prog(0.50, f"4/6 — Đang tính External Log-Likelihood (Importance Sampling, n_is={n_is})...")
     if t_cfg["ll"]:
         ll_ext, mc_se_ext, indiv_m2ll, indiv_mc_se = loglik_is(
             ext_res, n_is=n_is, seed=seed + 2, return_individual=True
@@ -3092,6 +3225,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
         indiv_ll_df = pd.DataFrame()
 
     # 4. Task: Predictions & Diagnostics (PRED, PRED_medianCOV, IPRED mode & mean, IWRES mode & mean, PWRES, NPDE)
+    _prog(0.66, f"5/6 — Đang tính GOF, NPDE (K={K_npde}) và bộ kiểm định Monolix Tests/...")
     diag = compute_diagnostics(ext_res, phi_hat, K=K_npde if t_cfg["diagnostics"] else 50, seed=seed + 1)
     tt = diag["table"]
 
@@ -3146,6 +3280,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     metrics_ipred_mean = compute_prediction_metrics(tt["DV"].values, tt["IPRED_mean"].values, n_boot=1000, seed=seed + 8)
 
     if t_cfg["seq_bayes"]:
+        _prog(0.80, "6/6 — Đang chạy Sequential Bayesian TDM Forecasting & External VPC...")
         seq_df = compute_sequential_bayesian_forecast(ext_res, mode=seq_mode)
         metrics_bpred = (
             compute_prediction_metrics(seq_df["DV"].values, seq_df["BPRED"].values, n_boot=1000, seed=seed + 5)
@@ -3192,6 +3327,7 @@ def run_external_validation(ext_source, fixed_spec, K_npde=1000, n_vpc=500, n_is
     ebe_table = pd.DataFrame(ebe_rows)
 
     mlxtran_fixed = generate_monolix_fixed_mlxtran(fixed_spec)
+    _prog(1.0, "Hoàn tất kịch bản Thẩm định Ngoại chuẩn Monolix!")
 
     return {
         "fixed_spec": fixed_spec,
