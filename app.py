@@ -2720,10 +2720,22 @@ output = {{Cc}}
                     st.markdown("##### Thông số quần thể ban đầu (θ):")
                     pop_params = {}
                     for p, d, u, r in zip(names, mi["defaults"], mi["units"], mi["ranges"]):
-                        step = 0.05 if r[1] < 10 else 0.5
+                        lo, hi = float(r[0]), float(r[1])
                         val_k = key(f"pop_{p}")
-                        val_arg = None if val_k in st.session_state else float(d)
-                        pop_params[p] = st.slider(f"{p} ({u})", float(r[0]), float(r[1]), val_arg, float(step), key=val_k)
+                        if val_k in st.session_state:
+                            cur_v = float(st.session_state[val_k])
+                            if not np.isfinite(cur_v) or cur_v <= 0:
+                                cur_v = float(d)
+                                st.session_state[val_k] = cur_v
+                            lo = min(lo, cur_v)
+                            hi = max(hi, cur_v)
+                            val_arg = None
+                        else:
+                            val_arg = float(d)
+                            lo = min(lo, val_arg)
+                            hi = max(hi, val_arg)
+                        step = 0.05 if hi < 10 else 0.5
+                        pop_params[p] = st.slider(f"{p} ({u})", lo, hi, val_arg, float(step), key=val_k)
 
                     st.markdown("##### Biến thiên giữa các cá thể (ω):")
                     omega_dict = {p: st.slider(f"ω_{p}", 0.05, 1.0, float(st.session_state.get(key(f"om_{p}"), 0.3)), 0.05, key=key(f"om_{p}")) for p in names}
