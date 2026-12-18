@@ -2563,7 +2563,12 @@ def main():
             with c_sel2:
                 st.markdown("#### Thông tin Cấu hình & Định nghĩa Giải tích")
                 st.markdown(f"- **Mô hình**: `{model_name}`")
-                st.markdown(f"- **Thời gian truyền $t_{{inf}}$**: `{tinf:.2f} h`")
+                if "Oral" in model_name:
+                    st.markdown("- **Đường dùng**: `Đường uống (Oral / Extravascular — không dùng t_inf)`")
+                elif "Bolus" in model_name:
+                    st.markdown("- **Đường dùng**: `Tiêm tĩnh mạch nhanh (IV Bolus)`")
+                else:
+                    st.markdown(f"- **Thời gian truyền $t_{{inf}}$**: `{tinf:.2f} h`")
                 lib_id = st.session_state.get("selected_lib_model")
                 lib_entry = next((m for m in MONOLIX_LIBRARY if m["id"] == lib_id), None)
                 if lib_entry:

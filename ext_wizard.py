@@ -374,12 +374,15 @@ def _render_step3_structural_model(proj):
             value=proj.get("origin_label", chosen),
             key="ext_wiz_label_input",
         )
-        proj["tinf"] = float(st.number_input(
-            "Thời gian truyền mặc định tinf (giờ, nếu file không có cột TINF/RATE):",
-            min_value=0.01, value=float(proj.get("tinf", 1.0)), step=0.25, key="ext_wiz_tinf_input",
-        ))
-        if proj.get("data") is not None:
-            proj["data"]["tinf"] = proj["tinf"]
+        if "Oral" not in proj["model_name"] and "Bolus" not in proj["model_name"]:
+            proj["tinf"] = float(st.number_input(
+                "Thời gian truyền mặc định tinf (giờ, nếu file không có cột TINF/RATE):",
+                min_value=0.01, value=float(proj.get("tinf", 1.0)), step=0.25, key="ext_wiz_tinf_input",
+            ))
+            if proj.get("data") is not None:
+                proj["data"]["tinf"] = proj["tinf"]
+        else:
+            st.caption("Đường dùng Oral / Bolus: hệ thống không sử dụng thời gian truyền $t_{inf}$.")
 
         up_mlx_txt = st.file_uploader(
             "Hoặc nạp trực tiếp file mô hình Monolix (.txt — vd: POD_V2_TBIL_CL.txt):",
