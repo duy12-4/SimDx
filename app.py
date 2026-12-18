@@ -2771,7 +2771,9 @@ output = {{Cc}}
                             bdf_cur = clinical_data.get("baseline_cov")
                             def_med = float(np.nanmedian(pd.to_numeric(bdf_cur[ref_cov if ref_cov in bdf_cur.columns else f"{ref_cov}_base"], errors="coerce"))) if bdf_cur is not None else 70.0
                             cur_custom = clinical_data.get("custom_ref_medians", {}).get(ref_cov, def_med)
-                            new_ref_val = c_ref2.number_input("Giá trị tham chiếu (Ref)", 0.1, 1000.0, float(round(cur_custom, 2)), 1.0, key="custom_ref_val_input")
+                            if not np.isfinite(cur_custom) or float(cur_custom) < 1e-4:
+                                cur_custom = 70.0
+                            new_ref_val = c_ref2.number_input("Giá trị tham chiếu (Ref)", min_value=1e-4, value=float(round(cur_custom, 4)), step=1.0, key="custom_ref_val_input")
                             if st.button("Áp dụng giá trị tham chiếu", key="btn_apply_custom_ref", use_container_width=True):
                                 clinical_data.setdefault("custom_ref_medians", {})[ref_cov] = float(new_ref_val)
                                 st.session_state["clinical_data"] = clinical_data
