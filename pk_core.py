@@ -719,6 +719,31 @@ MODELS = {
                                            defaults=[0.5, 1.2, 15.0, 4.0, 8.0, 40.0],
                                            units=["h", "1/h", "L", "L/h", "L/h", "L"],
                                            ranges=[(0.01, 5.0), (0.1, 5.0), (5.0, 50.0), (1.0, 20.0), (1.0, 30.0), (10.0, 150.0)]),
+    "2-Compartment (Oral with Tlag — POD/TBIL)": dict(
+        fn=None,
+        params=["Tlag", "ka", "V1", "CL", "Q", "V2"],
+        defaults=[0.85, 1.08, 200.0, 8.2, 86.0, 2880.0],
+        units=["h", "1/h", "L", "L/h", "L/h", "L"],
+        ranges=[(0.01, 5.0), (0.05, 10.0), (10.0, 1000.0), (0.5, 50.0), (1.0, 300.0), (50.0, 5000.0)],
+        default_regressors=[
+            {"param": "V2", "col": "POD", "ref": 14.0, "beta": 1.47, "interp": "linear"},
+            {"param": "CL", "col": "TOTAL_BILIRUBIN", "ref": 25.9, "beta": -0.40, "interp": "linear"},
+        ],
+    ),
+    "1-Compartment (Oral — Zero-Order Tk0)": dict(
+        fn=None,
+        params=["Tk0", "V", "CL"],
+        defaults=[2.0, 20.0, 5.0],
+        units=["h", "L", "L/h"],
+        ranges=[(0.1, 12.0), (5.0, 100.0), (0.5, 30.0)],
+    ),
+    "2-Compartment (Oral — Zero-Order Tk0)": dict(
+        fn=None,
+        params=["Tk0", "V1", "CL", "Q", "V2"],
+        defaults=[2.0, 15.0, 5.0, 8.0, 40.0],
+        units=["h", "L", "L/h", "L/h", "L"],
+        ranges=[(0.1, 12.0), (5.0, 100.0), (0.5, 30.0), (1.0, 50.0), (10.0, 200.0)],
+    ),
     "2-Compartment (IV Infusion)": dict(fn=model_2cpt_iv, params=["V1", "CL", "Q", "V2"],
                                         defaults=[15.0, 5.0, 8.0, 30.0],
                                         units=["L", "L/h", "L/h", "L"],
@@ -737,6 +762,13 @@ MODELS = {
                                  defaults=[1.2, 12.0, 4.0, 6.0, 25.0, 3.0, 60.0],
                                  units=["1/h", "L", "L/h", "L/h", "L", "L/h", "L"],
                                  ranges=[(0.1, 5.0), (3.0, 40.0), (0.5, 20.0), (0.5, 20.0), (5.0, 80.0), (0.5, 20.0), (10.0, 200.0)]),
+    "3-Compartment (Oral with Tlag)": dict(
+        fn=None,
+        params=["Tlag", "ka", "V1", "CL", "Q2", "V2", "Q3", "V3"],
+        defaults=[0.5, 1.2, 12.0, 4.0, 6.0, 25.0, 3.0, 60.0],
+        units=["h", "1/h", "L", "L/h", "L/h", "L", "L/h", "L"],
+        ranges=[(0.01, 5.0), (0.1, 5.0), (3.0, 40.0), (0.5, 20.0), (0.5, 20.0), (5.0, 80.0), (0.5, 20.0), (10.0, 200.0)],
+    ),
     "3-Compartment (IV Infusion)": dict(fn=None, params=["V1", "CL", "Q2", "V2", "Q3", "V3"],
                                         defaults=[12.0, 4.0, 6.0, 25.0, 3.0, 60.0],
                                         units=["L", "L/h", "L/h", "L", "L/h", "L"],
@@ -795,6 +827,8 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
         active_cov_mode = cov_mode if cov_mode is not None else (data.get("cov_mode", "time-varying") if data else "time-varying")
         
         active_regressors = data.get("regressors", None) if data is not None else None
+        if not active_regressors and model_name in MODELS and MODELS[model_name].get("default_regressors"):
+            active_regressors = MODELS[model_name]["default_regressors"]
         has_general_reg = bool(active_regressors) and (data is not None and "sub_cov_events" in data)
         has_time_varying = (
             has_general_reg or (
@@ -1071,7 +1105,7 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
                 V2_val = float(np.exp(phi[m, 4]))
                 out[m, :] = solve_2cpt_oral_multidose(d_list, t_row, ka_val, V1_val, CL_val, Q_val, V2_val)
 
-            elif model_name == "2-Compartment (Oral with Tlag)":
+            elif model_name in ("2-Compartment (Oral with Tlag)", "2-Compartment (Oral with Tlag — POD/TBIL)"):
                 tlag_val = float(np.exp(phi[m, 0]))
                 ka_val = float(np.exp(phi[m, 1]))
                 V1_val = float(np.exp(phi[m, 2]))
@@ -1080,6 +1114,35 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
                 V2_val = float(np.exp(phi[m, 5]))
                 t_eff = np.maximum(t_row - tlag_val, 0.0)
                 conc_eff = solve_2cpt_oral_multidose(d_list, t_eff, ka_val, V1_val, CL_val, Q_val, V2_val)
+                out[m, :] = np.where(t_row >= tlag_val, conc_eff, 0.0)
+
+            elif model_name == "1-Compartment (Oral — Zero-Order Tk0)":
+                tk0_val = max(float(np.exp(phi[m, 0])), 0.01)
+                V_val = float(np.exp(phi[m, 1]))
+                CL_val = float(np.exp(phi[m, 2]))
+                d_tk0 = [(x[0], x[1], tk0_val) for x in d_list]
+                out[m, :] = solve_1cpt_infusion(d_tk0, tk0_val, t_row, CL_val, V_val)
+
+            elif model_name == "2-Compartment (Oral — Zero-Order Tk0)":
+                tk0_val = max(float(np.exp(phi[m, 0])), 0.01)
+                V1_val = float(np.exp(phi[m, 1]))
+                CL_val = float(np.exp(phi[m, 2]))
+                Q_val = float(np.exp(phi[m, 3]))
+                V2_val = float(np.exp(phi[m, 4]))
+                d_tk0 = [(x[0], x[1], tk0_val) for x in d_list]
+                out[m, :] = solve_2cpt_iv_multidose(d_tk0, tk0_val, t_row, V1_val, CL_val, Q_val, V2_val)
+
+            elif model_name == "3-Compartment (Oral with Tlag)":
+                tlag_val = float(np.exp(phi[m, 0]))
+                ka_val = float(np.exp(phi[m, 1]))
+                V1_val = float(np.exp(phi[m, 2]))
+                CL_val = float(np.exp(phi[m, 3]))
+                Q2_val = float(np.exp(phi[m, 4]))
+                V2_val = float(np.exp(phi[m, 5]))
+                Q3_val = float(np.exp(phi[m, 6]))
+                V3_val = float(np.exp(phi[m, 7]))
+                t_eff = np.maximum(t_row - tlag_val, 0.0)
+                conc_eff = solve_3cpt_oral_multidose(d_list, t_eff, ka_val, V1_val, CL_val, Q2_val, V2_val, Q3_val, V3_val)
                 out[m, :] = np.where(t_row >= tlag_val, conc_eff, 0.0)
 
             elif model_name == "3-Compartment (Oral)":
