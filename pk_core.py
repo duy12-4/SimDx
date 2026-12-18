@@ -8,6 +8,7 @@ SAEM:     E-step = MCMC 3 kernel (prior, random-walk từng thành phần, rando
 Sau SAEM: EBE (mode), -2LL (importance sampling), SE/RSE (FIM tuyến tính hoá),
           PRED/IPRED/IWRES/PWRES/NPDE, shrinkage, VPC.
 """
+import re
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
@@ -335,6 +336,270 @@ def solve_mm_multidose(doses, t_obs, V, Vmax, Km):
     return out[0] if scalar else out
 
 
+def _eval_regressor_at(events, t_val, interp="linear"):
+    """Đánh giá giá trị regressor tại thời điểm t_val (linearInterpolation hoặc lastValue chuẩn Monolix)."""
+    if not events:
+        return np.nan
+    if len(events) == 1 or t_val <= events[0][0]:
+        return float(events[0][1])
+    if t_val >= events[-1][0]:
+        return float(events[-1][1])
+    # Binary search
+    lo, hi = 0, len(events) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if events[mid][0] <= t_val:
+            lo = mid
+        else:
+            hi = mid
+    t0, v0 = events[lo]
+    t1, v1 = events[hi]
+    if interp == "last" or t1 <= t0:
+        return float(v0)
+    w = (t_val - t0) / (t1 - t0)
+    return float(v0 + w * (v1 - v0))
+
+
+def _exp_conv_I(lam, ka, dt):
+    """Exact integral int_0^dt exp(-lam*(dt-u)) * exp(-ka*u) du."""
+    d = ka - lam
+    if abs(d) < 1e-6:
+        return dt * np.exp(-lam * dt)
+    return (np.exp(-lam * dt) - np.exp(-ka * dt)) / d
+
+
+def solve_general_tv_multidose(model_name, doses, default_tinf, t_obs, base_params,
+                               sub_cov_events, regressors):
+    """
+    Bộ giải đa liều tổng quát cho 1-ngăn & 2-ngăn (IV Bolus/Infusion & Oral có/không Tlag)
+    hỗ trợ BẤT KỲ Time-Varying Regressor nào (chuẩn Monolix `use=regressor` với `linearInterpolation`
+    hoặc `lastValue`) tác động lên bất kỳ tham số PK nào: P_cov(t) = P_base * (Reg(t) / Ref)^beta.
+    Sử dụng bước giải tích chính xác (exact piecewise analytical propagator) trên từng đoạn thời gian.
+    """
+    t_obs = np.asarray(t_obs, dtype=float)
+    scalar = (t_obs.ndim == 0)
+    if scalar:
+        t_obs = t_obs.reshape(1)
+    if not doses or len(t_obs) == 0:
+        return 0.0 if scalar else np.zeros(len(t_obs), dtype=float)
+
+    is_oral = ("Oral" in model_name)
+    is_2cpt = ("2-Compartment" in model_name)
+    tlag = float(base_params.get("Tlag", 0.0)) if "Tlag" in model_name else 0.0
+    t_max = float(np.max(t_obs))
+
+    # Map regressor events for this subject
+    reg_resolved = []
+    for rg in (regressors or []):
+        col = rg["col"]
+        ev = sub_cov_events.get(col) if isinstance(sub_cov_events, dict) else None
+        if not ev:
+            # Fuzzy case-insensitive / alias match (e.g. TBIL <-> TOTAL_BILIRUBIN)
+            if isinstance(sub_cov_events, dict):
+                cl = col.lower()
+                for k_ev, v_ev in sub_cov_events.items():
+                    kl = k_ev.lower()
+                    if kl == cl or (cl == "tbil" and "total_bilirubin" in kl) or (cl == "total_bilirubin" and kl == "tbil"):
+                        ev = v_ev
+                        break
+        if ev:
+            ev_s = sorted([(float(te), float(ve)) for te, ve in ev if np.isfinite(ve) and ve > 0], key=lambda x: x[0])
+            if ev_s:
+                reg_resolved.append((rg["param"], ev_s, float(rg["ref"]), float(rg["beta"]), rg.get("interp", "linear")))
+
+    # Collect event grid: dose arrivals, infusion stops, observation times, regressor knots
+    dose_arrivals = {}
+    inf_intervals = []
+    time_pts = set(float(to) for to in t_obs if to >= 0.0)
+    for d_item in doses:
+        td = float(d_item[0])
+        amt = float(d_item[1])
+        if td > t_max + 1e-9:
+            continue
+        if is_oral:
+            t_arr = td + tlag
+            if t_arr <= t_max + 1e-9:
+                dose_arrivals[t_arr] = dose_arrivals.get(t_arr, 0.0) + amt
+                time_pts.add(t_arr)
+        else:
+            ti = 0.01 if "Bolus" in model_name else max(float(d_item[2]) if len(d_item) > 2 else float(default_tinf), 0.001)
+            inf_intervals.append((td, td + ti, amt / ti))
+            time_pts.add(td)
+            if td + ti <= t_max + 1e-9:
+                time_pts.add(td + ti)
+
+    for _, ev_s, _, _, _ in reg_resolved:
+        for te, _ in ev_s:
+            if 0.0 <= te <= t_max:
+                time_pts.add(te)
+
+    grid = sorted(time_pts)
+    if not grid:
+        return 0.0 if scalar else np.zeros(len(t_obs), dtype=float)
+
+    # Subdivide long intervals where linear-interpolated regressors change significantly (>12%)
+    refined = [grid[0]]
+    for idx_g in range(len(grid) - 1):
+        ta, tb = grid[idx_g], grid[idx_g + 1]
+        if tb - ta <= 1e-9:
+            continue
+        n_sub = 1
+        if tb - ta > 2.0 and reg_resolved:
+            for _, ev_s, _, _, interp in reg_resolved:
+                if interp == "linear":
+                    va = _eval_regressor_at(ev_s, ta, "linear")
+                    vb = _eval_regressor_at(ev_s, tb, "linear")
+                    if va > 0 and abs(vb - va) / va > 0.12:
+                        n_sub = max(n_sub, min(4, int(np.ceil(abs(vb - va) / (0.12 * va)))))
+        for s_k in range(1, n_sub + 1):
+            refined.append(ta + (tb - ta) * (s_k / n_sub))
+
+    # Propagate state (Ad, A1, A2) across refined grid
+    Ad, A1, A2 = 0.0, 0.0, 0.0
+    obs_conc = {}
+
+    def _params_at(t_eval):
+        p = dict(base_params)
+        for p_name, ev_s, ref_v, b_val, interp in reg_resolved:
+            if p_name in p and b_val != 0.0:
+                rv = _eval_regressor_at(ev_s, t_eval, interp)
+                if np.isfinite(rv) and rv > 0 and ref_v > 0:
+                    p[p_name] = p[p_name] * ((rv / ref_v) ** b_val)
+        return p
+
+    # Apply any dose at grid[0]
+    t_prev = refined[0]
+    if t_prev in dose_arrivals:
+        Ad += dose_arrivals[t_prev]
+    p0 = _params_at(t_prev)
+    V1_0 = max(float(p0.get("V1", p0.get("V", 1.0))), 1e-6)
+    obs_conc[t_prev] = A1 / V1_0
+
+    for idx_r in range(len(refined) - 1):
+        ta = refined[idx_r]
+        tb = refined[idx_r + 1]
+        dt = tb - ta
+        if dt > 1e-12:
+            tm = 0.5 * (ta + tb)
+            pm = _params_at(tm)
+            ka = max(float(pm.get("ka", 1.0)), 1e-9) if is_oral else 0.0
+            V1 = max(float(pm.get("V1", pm.get("V", 1.0))), 1e-6)
+            CL = max(float(pm.get("CL", 1.0)), 1e-9)
+            k10 = CL / V1
+
+            # Active infusion rate at midpoint
+            R_inf = 0.0
+            if inf_intervals:
+                for t_st, t_en, r_val in inf_intervals:
+                    if t_st <= tm < t_en:
+                        R_inf += r_val
+
+            if not is_2cpt:
+                e_k = np.exp(-k10 * dt)
+                A1_new = A1 * e_k
+                if is_oral and Ad > 0.0:
+                    A1_new += ka * Ad * _exp_conv_I(k10, ka, dt)
+                    Ad = Ad * np.exp(-ka * dt)
+                if R_inf > 0.0:
+                    A1_new += (R_inf / k10) * (1.0 - e_k)
+                A1 = A1_new
+            else:
+                Q = max(float(pm.get("Q", 1.0)), 1e-9)
+                V2 = max(float(pm.get("V2", 1.0)), 1e-6)
+                k12 = Q / V1
+                k21 = Q / V2
+                S = k10 + k12 + k21
+                P_k = k10 * k21
+                disc = np.sqrt(max(S * S - 4.0 * P_k, 1e-30))
+                al = max(0.5 * (S + disc), 1e-9)
+                be = max(0.5 * (S - disc), 1e-9)
+                diff = be - al if abs(be - al) >= 1e-9 else 1e-9
+                e_a = np.exp(-al * dt)
+                e_b = np.exp(-be * dt)
+
+                m11 = ((k21 - al) * e_a - (k21 - be) * e_b) / diff
+                m12 = k21 * (e_a - e_b) / diff
+                m21 = k12 * (e_a - e_b) / diff
+                m22 = ((k10 + k12 - al) * e_a - (k10 + k12 - be) * e_b) / diff
+
+                A1_new = m11 * A1 + m12 * A2
+                A2_new = m21 * A1 + m22 * A2
+
+                if is_oral and Ad > 0.0:
+                    Ia = _exp_conv_I(al, ka, dt)
+                    Ib = _exp_conv_I(be, ka, dt)
+                    A1_new += ka * Ad * ((k21 - al) * Ia - (k21 - be) * Ib) / diff
+                    A2_new += ka * Ad * k12 * (Ia - Ib) / diff
+                    Ad = Ad * np.exp(-ka * dt)
+                if R_inf > 0.0:
+                    Ja = (1.0 - e_a) / al
+                    Jb = (1.0 - e_b) / be
+                    A1_new += R_inf * ((k21 - al) * Ja - (k21 - be) * Jb) / diff
+                    A2_new += R_inf * k12 * (Ja - Jb) / diff
+
+                A1, A2 = A1_new, A2_new
+
+        if tb in dose_arrivals:
+            Ad += dose_arrivals[tb]
+        pb = _params_at(tb)
+        V1_b = max(float(pb.get("V1", pb.get("V", 1.0))), 1e-6)
+        obs_conc[tb] = max(0.0, A1 / V1_b)
+
+    out = np.array([obs_conc.get(float(to), 0.0) for to in t_obs], dtype=float)
+    return float(out[0]) if scalar else out
+
+
+def parse_mlxtran_model_txt(txt_content):
+    """
+    Phân tích tệp mô hình cấu trúc Monolix (.txt), ví dụ POD_V2_TBIL_CL.txt:
+    - Nhận diện mô hình cấu trúc (1/2 ngăn, IV/Oral, có/không Tlag).
+    - Nhận diện khai báo `COL = {use=regressor}`.
+    - Nhận diện phương trình dạng power `Pcov = P * ((COL / REF)^COEF)` để tự động
+      thiết lập danh sách `regressors` cho SimDx.
+    """
+    text = str(txt_content)
+    # 1. Detect regressor columns
+    reg_cols = re.findall(r"(\w+)\s*=\s*\{\s*use\s*=\s*regressor\s*\}", text, flags=re.IGNORECASE)
+
+    # 2. Detect power equations: e.g. V2cov = V2*((POD/14)^x) or Clcov = Cl*((TBIL/25.9)^y)
+    eq_pattern = re.compile(
+        r"(\w+)\s*=\s*(\w+)\s*\*\s*\(\s*\(\s*(\w+)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*\)\s*\^\s*(\w+)\s*\)"
+    )
+    param_norm = {"cl": "CL", "v": "V", "v1": "V1", "v2": "V2", "q": "Q", "ka": "ka", "tlag": "Tlag"}
+    regressors = []
+    for lhs, base_p, col, ref_s, coef_name in eq_pattern.findall(text):
+        p_canon = param_norm.get(base_p.lower(), base_p)
+        regressors.append({
+            "param": p_canon,
+            "col": col,
+            "ref": float(ref_s),
+            "coef_name": coef_name,
+            "beta": 0.0,
+            "interp": "linear",
+        })
+
+    # 3. Detect structural model from pkmodel(...) or inputs
+    has_tlag = bool(re.search(r"\bTlag\b", text, flags=re.IGNORECASE))
+    has_ka = bool(re.search(r"\bka\b", text, flags=re.IGNORECASE))
+    has_2cpt = bool(re.search(r"\b(V2|Q|k12|k21)\b", text))
+    if has_ka:
+        if has_2cpt:
+            model_name = "2-Compartment (Oral with Tlag)" if has_tlag else "2-Compartment (Oral)"
+        else:
+            model_name = "1-Compartment (Oral with Tlag)" if has_tlag else "1-Compartment (Oral)"
+    else:
+        if has_2cpt:
+            model_name = "2-Compartment (IV Infusion)"
+        else:
+            model_name = "1-Compartment IV infusion (multi-dose)"
+
+    return {
+        "model_name": model_name,
+        "regressor_cols": reg_cols,
+        "regressors": regressors,
+    }
+
+
 def solve_1cpt_infusion(doses, tinf, t_obs, cl_events, V, v_events=None):
     """
     Event-driven structural solver for 1-Compartment IV infusion with multi-dose,
@@ -529,12 +794,16 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
         ref_medians = data.get("ref_medians", {}) if data is not None else {}
         active_cov_mode = cov_mode if cov_mode is not None else (data.get("cov_mode", "time-varying") if data else "time-varying")
         
+        active_regressors = data.get("regressors", None) if data is not None else None
+        has_general_reg = bool(active_regressors) and (data is not None and "sub_cov_events" in data)
         has_time_varying = (
-            active_cov_mode == "time-varying" and
-            data is not None and
-            "sub_cov_events" in data and
-            cov_model is not None and
-            bool(cov_model.get("CL", []))
+            has_general_reg or (
+                active_cov_mode == "time-varying" and
+                data is not None and
+                "sub_cov_events" in data and
+                cov_model is not None and
+                bool(cov_model.get("CL", []))
+            )
         )
         
         if subject_ids is None:
@@ -679,7 +948,17 @@ def predict(model_name, t, dose, phi, data=None, sub_doses=None, sub_cov=None,
                 d_list = [(d[0], d[1], 0.01) for d in d_list]
                 
             t_row = t[m] if hasattr(t, "shape") and t.ndim > 1 else t
-            
+
+            # ── General Time-Varying Regressor Solver (chuẩn Monolix use=regressor: POD, TBIL, CLCr...) ──
+            if has_general_reg and model_name in MODELS:
+                p_names_m = MODELS[model_name]["params"]
+                base_p = {pn: float(np.exp(phi[m, idx_pn])) for idx_pn, pn in enumerate(p_names_m)}
+                ev_sub = sub_cov[m] if (sub_cov is not None and m < len(sub_cov)) else data["sub_cov_events"].get(sid, {})
+                out[m, :] = solve_general_tv_multidose(
+                    model_name, d_list, default_tinf, t_row, base_p, ev_sub, active_regressors
+                )
+                continue
+
             if model_name == "1-Compartment IV infusion (multi-dose)":
                 phi_cl = phi[m, 0]
                 phi_v = phi[m, 1]
@@ -996,6 +1275,8 @@ def prepare_data(data_source, cov_model=None, cov_mode="time-varying"):
         d["cat_info"] = cat_info
         d["cov_types"] = cov_types
         d["cov_mode"] = cov_mode
+        if fixed_spec.get("regressors"):
+            d["regressors"] = [dict(r) for r in fixed_spec["regressors"]]
         d["dose"] = np.zeros((d["N"], 1))
         return d
 
@@ -1322,14 +1603,15 @@ def compute_fim(res, phi_hat):
             H[i, j] = H[j, i] = (m2ll(th0 + ei + ej) - m2ll(th0 + ei - ej)
                                  - m2ll(th0 - ei + ej) + m2ll(th0 - ei - ej)) / (4 * h[i] * h[j])
     w, v = np.linalg.eigh(H)
-    if np.all(w > 1e-7):
-        cov = 2 * np.linalg.inv(H)
+    w_max = float(np.max(np.abs(w))) if len(w) > 0 else 1.0
+    w_floor = max(1e-2, 1e-4 * w_max)
+    if np.all(w > w_floor):
+        cov = 2.0 * np.linalg.inv(H)
     else:
-        # Chuẩn hoá phổ (Spectral Regularization / Moore-Penrose Pseudo-Inverse)
-        # Tương tự cơ chế của Monolix/NONMEM khi xuất hiện tham số ngoại vi ill-conditioned
-        w_clipped = np.maximum(w, 1e-6)
-        H_inv = v @ np.diag(1.0 / w_clipped) @ v.T
-        cov = 2 * H_inv
+        # Damped spectral regularization (tránh bùng nổ SE hàng chục nghìn % khi Hessian gần suy biến)
+        inv_w = np.where(w > w_floor, 1.0 / w, 1.0 / (np.maximum(w, 0.0) + w_floor))
+        H_inv = v @ np.diag(inv_w) @ v.T
+        cov = 2.0 * H_inv
     diag_c = np.diag(cov)
     se = np.where(diag_c > 0, np.sqrt(np.maximum(diag_c, 0.0)), np.nan)
     labels = [(f"{names[j]}" if k == 0 else f"beta_{names[j]}_{res['cov_model'].get(names[j], [])[k - 1]}")
@@ -2123,6 +2405,7 @@ def build_fixed_model_spec(res, label=None):
         "cat_info": cat_info,
         "cov_types": cov_types,
         "cov_mode": cov_mode,
+        "regressors": [dict(r) for r in d.get("regressors", [])],
         "tinf": tinf,
         "train_summary": train_summary,
     }
@@ -2131,7 +2414,7 @@ def build_fixed_model_spec(res, label=None):
 def build_manual_model_spec(model_name, theta, omega, err, error_model="combined",
                             cov_model=None, beta_cov=None, ref_medians=None,
                             cat_info=None, cov_types=None, cov_mode="time-varying",
-                            tinf=1.0, label="Manual / Literature Model"):
+                            tinf=1.0, label="Manual / Literature Model", regressors=None):
     """
     Tạo đặc tả mô hình cố định (FIXED) từ tham số nhập tay / y văn để thẩm định ngoại
     trực tiếp trên dữ liệu lâm sàng (tương đương chế độ FIXED của Monolix).
@@ -2196,6 +2479,7 @@ def build_manual_model_spec(model_name, theta, omega, err, error_model="combined
         "cat_info": c_info,
         "cov_types": c_types,
         "cov_mode": cov_mode,
+        "regressors": [dict(r) for r in (regressors or [])],
         "tinf": float(tinf),
         "train_summary": {"N": 0, "nobs": 0, "m2ll_train": np.nan},
     }
@@ -2316,6 +2600,8 @@ def prepare_external_data(ext_source, fixed_spec):
         d["cat_info"] = cat_info
         d["cov_types"] = cov_types
         d["cov_mode"] = cov_mode
+        if fixed_spec.get("regressors"):
+            d["regressors"] = [dict(r) for r in fixed_spec["regressors"]]
         d["dose"] = np.zeros((d["N"], 1))
         if "tinf" not in d:
             d["tinf"] = float(fixed_spec.get("tinf", 1.0))

@@ -138,6 +138,7 @@ def project_from_fit(res, data=None):
         "train_refs": refs,
         "train_cat_info": cat_info,
         "train_cov_types": dict(d.get("cov_types", {})),
+        "regressors": [dict(r) for r in d.get("regressors", [])],
     }
     if data is not None:
         proj["cov_defs"] = default_cov_defs(data, refs, cat_info)
@@ -166,6 +167,7 @@ def blank_project(model_name):
         "train_refs": {},
         "train_cat_info": {},
         "train_cov_types": {},
+        "regressors": [],
     }
 
 
@@ -221,6 +223,7 @@ def build_spec(proj):
         cov_mode=proj["cov_mode"],
         tinf=proj["tinf"],
         label=proj.get("origin_label", "External project"),
+        regressors=[dict(r) for r in proj.get("regressors", [])],
     )
     return spec
 

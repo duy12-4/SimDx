@@ -343,6 +343,34 @@ def test_ext_project_wizard_gates_and_spec():
     assert "method=FIXED" in mlx_txt
 
 
+def test_mlxtran_txt_parser_and_general_regressor_solver():
+    """Kiểm chứng parser file mô hình Monolix (.txt) và bộ giải Time-Varying Regressor tổng quát."""
+    sample_txt = """
+    [LONGITUDINAL]
+    input = {Tlag, ka, Cl, V1, Q, V2, POD, x, TBIL, y}
+    POD={use=regressor}
+    TBIL={use=regressor}
+    EQUATION:
+    V2cov = V2*((POD/14)^x)
+    Clcov = Cl*((TBIL/25.9)^y)
+    PK:
+    Cc = pkmodel(Tlag, ka, V, Cl=Clcov, k12, k21)
+    """
+    parsed = pk.parse_mlxtran_model_txt(sample_txt)
+    assert parsed["model_name"] == "2-Compartment (Oral with Tlag)"
+    assert len(parsed["regressors"]) == 2
+    assert parsed["regressors"][0]["param"] == "V2" and np.isclose(parsed["regressors"][0]["ref"], 14.0)
+    assert parsed["regressors"][1]["param"] == "CL" and np.isclose(parsed["regressors"][1]["ref"], 25.9)
+
+    # Constant regressors (beta=0) must match exact closed-form solve_2cpt_oral_multidose!
+    doses = [(0.0, 2000.0, 0.01), (12.0, 2000.0, 0.01), (24.0, 2000.0, 0.01)]
+    t_obs = np.array([11.5, 23.5, 35.5])
+    base_p = {"Tlag": 0.85, "ka": 1.08, "V1": 200.0, "CL": 8.2, "Q": 86.0, "V2": 2880.0}
+    c_gen = pk.solve_general_tv_multidose("2-Compartment (Oral with Tlag)", doses, 0.01, t_obs, base_p, {}, [])
+    c_ref = pk.solve_2cpt_oral_multidose(doses, np.maximum(t_obs - 0.85, 0.0), 1.08, 200.0, 8.2, 86.0, 2880.0)
+    assert np.allclose(c_gen, c_ref, rtol=1e-4, atol=1e-4)
+
+
 def test_tab8_monolix_workflow_ui_end_to_end():
     """Kiểm chứng giao diện Tab 8 đi qua đủ 7 bước Wizard Monolix (Data -> Roles -> Model -> Cov -> Ind -> Fixed -> Run)."""
     from streamlit.testing.v1 import AppTest

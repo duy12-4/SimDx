@@ -381,6 +381,34 @@ def _render_step3_structural_model(proj):
         if proj.get("data") is not None:
             proj["data"]["tinf"] = proj["tinf"]
 
+        up_mlx_txt = st.file_uploader(
+            "Hoặc nạp trực tiếp file mô hình Monolix (.txt — vd: POD_V2_TBIL_CL.txt):",
+            type=["txt"],
+            key="ext_wiz_mlx_txt_uploader",
+        )
+        if up_mlx_txt is not None:
+            txt_sig = f"{up_mlx_txt.name}_{len(up_mlx_txt.getvalue())}"
+            if st.session_state.get("ext_last_mlx_txt_sig") != txt_sig:
+                parsed = pk.parse_mlxtran_model_txt(up_mlx_txt.getvalue().decode("utf-8", errors="ignore"))
+                if parsed["model_name"] in pk.MODELS:
+                    ep.sync_model_params(proj, parsed["model_name"])
+                # Map regressor column names to actual columns in external data if possible
+                d_cols = list(proj["data"]["sub_cov_events"][proj["data"]["ids"][0]].keys()) if (proj.get("data") and proj["data"].get("sub_cov_events")) else []
+                regs_loaded = []
+                for rg in parsed["regressors"]:
+                    col_use = rg["col"]
+                    if col_use not in d_cols:
+                        for dc in d_cols:
+                            if dc.lower() == col_use.lower() or (col_use.lower() == "tbil" and "total_bilirubin" in dc.lower()):
+                                col_use = dc
+                                break
+                    regs_loaded.append({**rg, "col": col_use})
+                proj["regressors"] = regs_loaded
+                proj["origin_label"] = os.path.splitext(up_mlx_txt.name)[0]
+                st.session_state["ext_last_mlx_txt_sig"] = txt_sig
+                st.success(f"Đã nạp mô hình Monolix `{up_mlx_txt.name}` → `{parsed['model_name']}` ({len(regs_loaded)} regressor).")
+                st.rerun()
+
     with c2:
         mi = pk.MODELS[proj["model_name"]]
         st.markdown("#### Thông tin Giải tích Mô hình")
@@ -515,6 +543,37 @@ def _render_step5_individual_model(proj):
                     f"β ({bk})", value=cur_b, step=0.05, format="%.4f",
                     label_visibility="collapsed", key=f"ext_wiz_beta_{proj['model_name']}_{bk}",
                 ))
+
+    # Time-Varying Regressors (chuẩn Monolix use=regressor: POD(t) lên V2, TBIL(t) lên CL...)
+    st.markdown("---")
+    st.markdown("#### Time-Varying Regressors (`use=regressor` — $P_{\\text{cov}}(t) = P \\cdot (\\text{Reg}(t) / \\text{Ref})^\\beta$)")
+    regs = proj.setdefault("regressors", [])
+    d_ext = proj.get("data")
+    tv_cols = list(d_ext["sub_cov_events"][d_ext["ids"][0]].keys()) if (d_ext and d_ext.get("sub_cov_events") and len(d_ext["ids"]) > 0) else []
+    all_num_cols = list(dict.fromkeys(tv_cols + [c for c, cd in cov_defs.items() if cd["type"] == "continuous"]))
+
+    if regs:
+        to_remove = []
+        for idx_r, rg in enumerate(regs):
+            cr1, cr2, cr3, cr4, cr5, cr6 = st.columns([1.0, 1.4, 1.0, 1.0, 1.0, 0.5])
+            rg["param"] = cr1.selectbox("Param", names, index=names.index(rg["param"]) if rg["param"] in names else 0, key=f"ext_reg_p_{idx_r}")
+            col_opts = all_num_cols if all_num_cols else [rg["col"]]
+            if rg["col"] not in col_opts:
+                col_opts = [rg["col"]] + col_opts
+            rg["col"] = cr2.selectbox("Regressor Col", col_opts, index=col_opts.index(rg["col"]), key=f"ext_reg_c_{idx_r}")
+            rg["ref"] = float(cr3.number_input("Ref", min_value=1e-4, value=float(rg.get("ref", 1.0)), step=1.0, format="%.3f", key=f"ext_reg_ref_{idx_r}"))
+            rg["beta"] = float(cr4.number_input("β (x/y) [FIXED]", value=float(rg.get("beta", 0.0)), step=0.05, format="%.4f", key=f"ext_reg_b_{idx_r}"))
+            rg["interp"] = cr5.selectbox("Nội suy", ["linear", "last"], index=0 if rg.get("interp", "linear") == "linear" else 1, key=f"ext_reg_i_{idx_r}")
+            if cr6.button("✕", key=f"ext_reg_del_{idx_r}"):
+                to_remove.append(idx_r)
+        if to_remove:
+            proj["regressors"] = [r for i, r in enumerate(regs) if i not in to_remove]
+            st.rerun()
+
+    if all_num_cols:
+        if st.button("+ Thêm Time-Varying Regressor (use=regressor)", key="btn_ext_add_reg"):
+            regs.append({"param": names[-1], "col": all_num_cols[0], "ref": 10.0, "beta": 0.0, "interp": "linear"})
+            st.rerun()
 
     # Xem trước phương trình tầng cá thể
     st.markdown("#### Xem trước Phương trình Tầng Cá thể (`[INDIVIDUAL]`)")

@@ -258,7 +258,19 @@ def load_dataset(path, tinf=1.0, sheet_name=None, enforce_g4=True, flag_default_
                             tinf_row = amt_val / v_rate
                     except (TypeError, ValueError):
                         pass
-            d_list.append((float(r["Time"]), amt_val, tinf_row))
+            t_dose0 = float(r["Time"])
+            d_list.append((t_dose0, amt_val, tinf_row))
+            # Expand standard Monolix / NONMEM ADDL + II repeated doses
+            if "ADDL" in r.index and "II" in r.index and pd.notna(r["ADDL"]) and pd.notna(r["II"]):
+                try:
+                    n_addl = int(round(float(r["ADDL"])))
+                    ii_val = float(r["II"])
+                    if n_addl > 0 and ii_val > 0:
+                        for k_add in range(1, n_addl + 1):
+                            d_list.append((t_dose0 + k_add * ii_val, amt_val, tinf_row))
+                except (TypeError, ValueError):
+                    pass
+        d_list.sort(key=lambda x: x[0])
         sub_doses[sid] = d_list
 
         # Observations
