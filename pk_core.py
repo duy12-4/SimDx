@@ -1275,8 +1275,6 @@ def prepare_data(data_source, cov_model=None, cov_mode="time-varying"):
         d["cat_info"] = cat_info
         d["cov_types"] = cov_types
         d["cov_mode"] = cov_mode
-        if fixed_spec.get("regressors"):
-            d["regressors"] = [dict(r) for r in fixed_spec["regressors"]]
         d["dose"] = np.zeros((d["N"], 1))
         return d
 
