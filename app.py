@@ -2521,6 +2521,37 @@ def main():
                 if st.button("Mở Thư viện Mô hình Monolix Library (Browse Models)", type="secondary", use_container_width=True):
                     show_model_library_dialog()
 
+                up_tab2_mlx = st.file_uploader(
+                    "Hoặc nạp file mô hình Monolix tùy biến (.txt — vd: POD_V2_TBIL_CL.txt):",
+                    type=["txt"],
+                    key="tab2_mlx_txt_uploader",
+                )
+                if up_tab2_mlx is not None:
+                    sig2 = f"{up_tab2_mlx.name}_{len(up_tab2_mlx.getvalue())}"
+                    if st.session_state.get("tab2_last_mlx_sig") != sig2:
+                        parsed2 = pk.parse_mlxtran_model_txt(up_tab2_mlx.getvalue().decode("utf-8", errors="ignore"))
+                        if parsed2["model_name"] in pk.MODELS:
+                            st.session_state["chosen_model_name"] = parsed2["model_name"]
+                            st.session_state["model_structure_select"] = parsed2["model_name"]
+                            st.session_state["model_confirmed_for"] = parsed2["model_name"]
+                        d_cols2 = list(clinical_data["sub_cov_events"][clinical_data["ids"][0]].keys()) if (clinical_data and clinical_data.get("sub_cov_events") and len(clinical_data["ids"]) > 0) else []
+                        regs2 = []
+                        for rg in parsed2["regressors"]:
+                            cu = rg["col"]
+                            if cu not in d_cols2:
+                                for dc in d_cols2:
+                                    if dc.lower() == cu.lower() or (cu.lower() == "tbil" and "total_bilirubin" in dc.lower()):
+                                        cu = dc
+                                        break
+                            regs2.append({**rg, "col": cu})
+                        clinical_data["regressors"] = regs2
+                        st.session_state["clinical_data"] = clinical_data
+                        st.session_state["selected_lib_model"] = os.path.splitext(up_tab2_mlx.name)[0]
+                        st.session_state["tab2_last_mlx_sig"] = sig2
+                        save_current_session()
+                        st.success(f"Đã nạp `{up_tab2_mlx.name}` → `{parsed2['model_name']}` ({len(regs2)} regressor).")
+                        st.rerun()
+
                 if "selected_lib_model" in st.session_state:
                     lib_id = st.session_state["selected_lib_model"]
                     st.markdown(f"""
@@ -2779,6 +2810,32 @@ output = {{Cc}}
                                 st.success(f"Đã đặt chuẩn hóa `log({ref_cov} / {new_ref_val:.2f})`!")
                         else:
                             st.info("Chưa có biến liên tục nào được kích hoạt.")
+
+                    with st.expander("Time-Varying Regressors (use=regressor — vd: POD lên V2, TBIL lên CL)", expanded=bool(clinical_data.get("regressors"))):
+                        regs_t2 = clinical_data.setdefault("regressors", [])
+                        tv_cols_t2 = list(clinical_data["sub_cov_events"][clinical_data["ids"][0]].keys()) if (clinical_data.get("sub_cov_events") and len(clinical_data["ids"]) > 0) else []
+                        num_cols_t2 = list(dict.fromkeys(tv_cols_t2 + [c for c in ordered_covs if clinical_data.get("cov_types", {}).get(c) == "continuous"]))
+                        if regs_t2:
+                            del_idx = []
+                            for idx_r, rg in enumerate(regs_t2):
+                                cr1, cr2, cr3, cr4, cr5 = st.columns([1.0, 1.4, 0.9, 0.9, 0.4])
+                                rg["param"] = cr1.selectbox("Param", names, index=names.index(rg["param"]) if rg["param"] in names else 0, key=f"t2_reg_p_{idx_r}")
+                                c_opts = num_cols_t2 if num_cols_t2 else [rg["col"]]
+                                if rg["col"] not in c_opts:
+                                    c_opts = [rg["col"]] + c_opts
+                                rg["col"] = cr2.selectbox("Regressor", c_opts, index=c_opts.index(rg["col"]), key=f"t2_reg_c_{idx_r}")
+                                rg["ref"] = float(cr3.number_input("Ref", min_value=1e-4, value=float(rg.get("ref", 1.0)), step=1.0, format="%.2f", key=f"t2_reg_ref_{idx_r}"))
+                                rg["beta"] = float(cr4.number_input("β (x/y)", value=float(rg.get("beta", 0.0)), step=0.05, format="%.3f", key=f"t2_reg_b_{idx_r}"))
+                                if cr5.button("✕", key=f"t2_reg_del_{idx_r}"):
+                                    del_idx.append(idx_r)
+                            if del_idx:
+                                clinical_data["regressors"] = [r for i, r in enumerate(regs_t2) if i not in del_idx]
+                                st.session_state["clinical_data"] = clinical_data
+                                st.rerun()
+                        if num_cols_t2 and st.button("+ Thêm Time-Varying Regressor", key="btn_t2_add_reg", use_container_width=True):
+                            regs_t2.append({"param": names[-1], "col": num_cols_t2[0], "ref": 14.0, "beta": 0.0, "interp": "linear"})
+                            st.session_state["clinical_data"] = clinical_data
+                            st.rerun()
 
                     cov_mode = st.radio("Chế độ Covariate", ["time-varying", "baseline"], horizontal=True, key="main_cov_mode")
 
