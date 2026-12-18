@@ -51,7 +51,13 @@ st.markdown("""
         padding-top: 2.5rem;
     }
     [data-testid="stSidebar"] [data-testid="stSidebarHeader"] {
-        display: none !important;
+        display: flex !important;
+        align-items: center;
+        justify-content: flex-end;
+        height: 2.2rem !important;
+        min-height: 2.2rem !important;
+        padding: 0.25rem 0.5rem 0 0.5rem !important;
+        margin-bottom: 0 !important;
     }
     [data-testid="stSidebarContent"] {
         padding-top: 0 !important;
@@ -59,11 +65,13 @@ st.markdown("""
     [data-testid="stSidebarUserContent"] {
         padding-top: 0 !important;
     }
-    [data-testid="stSidebar"] [data-testid="stSidebarCollapseButton"] {
-        position: absolute;
-        top: 10px;
-        right: 10px;
-        z-index: 1001;
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="stExpandSidebarButton"],
+    [data-testid="collapsedControl"] {
+        display: flex !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+        z-index: 1001 !important;
     }
     [data-testid="stSidebar"] [data-testid="stElementContainer"]:has(.simdx-sidebar-brand) {
         position: sticky;
