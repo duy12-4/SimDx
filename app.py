@@ -332,15 +332,13 @@ def show_model_library_dialog():
 
         c_search, c_clear = st.columns([4, 1])
         search_q = c_search.text_input("Tìm kiếm tên mô hình...", placeholder="Ví dụ: bolus_1cpt_VCl, oral1_2cpt, infusion, Tlag...", label_visibility="collapsed", key="lib_search")
-        if c_clear.button("Xóa bộ lọc", key="btn_clear_filters"):
-            st.session_state["lib_admin"] = "Tất cả"
-            st.session_state["lib_delay"] = "Tất cả"
-            st.session_state["lib_absorp"] = "Tất cả"
-            st.session_state["lib_distrib"] = "Tất cả"
-            st.session_state["lib_elim"] = "Tất cả"
-            st.session_state["lib_param"] = "Tất cả"
+
+        def _reset_lib_filters():
+            for _fk in ["lib_admin", "lib_delay", "lib_absorp", "lib_distrib", "lib_elim", "lib_param"]:
+                st.session_state[_fk] = "Tất cả"
             st.session_state["lib_search"] = ""
-            st.rerun()
+
+        c_clear.button("Xóa bộ lọc", key="btn_clear_filters", on_click=_reset_lib_filters)
 
         # Match PK models
         matched_pk = []
